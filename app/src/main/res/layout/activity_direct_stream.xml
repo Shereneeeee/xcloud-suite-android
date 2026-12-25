@@ -1,0 +1,525 @@
+<?xml version="1.0" encoding="utf-8"?>
+<FrameLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:id="@+id/streamRoot"
+    android:layout_width="match_parent"
+    android:layout_height="match_parent"
+    android:background="#05080C"
+    android:keepScreenOn="true">
+
+    <!-- 1. Native Fullscreen WebRTC Video Renderer -->
+    <org.webrtc.SurfaceViewRenderer
+        android:id="@+id/surfaceRenderer"
+        android:layout_width="match_parent"
+        android:layout_height="match_parent" />
+
+    <!-- Subtle Color Profile / Night Brightness Tint Overlay -->
+    <View
+        android:id="@+id/colorFilterOverlay"
+        android:layout_width="match_parent"
+        android:layout_height="match_parent"
+        android:background="@android:color/transparent"
+        android:clickable="false"
+        android:focusable="false" />
+
+    <!-- 2. Native Virtual Xbox Controller Overlay (bersih, tidak menumpuk kiri atas) -->
+    <com.xcloudsuite.app.streaming.VirtualControllerOverlayView
+        android:id="@+id/virtualController"
+        android:layout_width="match_parent"
+        android:layout_height="match_parent"
+        android:visibility="visible" />
+
+    <!-- 3. Real-time Stats HUD Bar (Top Right, toggleable) -->
+    <LinearLayout
+        android:id="@+id/statsHudBar"
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:layout_gravity="top|end"
+        android:layout_marginTop="12dp"
+        android:layout_marginEnd="14dp"
+        android:background="@drawable/bg_quick_panel"
+        android:orientation="horizontal"
+        android:paddingStart="12dp"
+        android:paddingTop="6dp"
+        android:paddingEnd="12dp"
+        android:paddingBottom="6dp"
+        android:visibility="visible">
+
+        <TextView
+            android:id="@+id/statsHudText"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:fontFamily="monospace"
+            android:text="1080p · 60 FPS · 0.0 Mbps · Ping — ms · Loss 0.0%"
+            android:textColor="#E2E8F0"
+            android:textSize="11sp"
+            android:textStyle="bold" />
+    </LinearLayout>
+
+    <!-- 4. Loading & Queue Screen (Direct API Transition ala XStreaming) -->
+    <FrameLayout
+        android:id="@+id/loadingOverlay"
+        android:layout_width="match_parent"
+        android:layout_height="match_parent"
+        android:background="#060A0F"
+        android:clickable="true"
+        android:focusable="true">
+
+        <ImageView
+            android:id="@+id/loadingHeroImage"
+            android:layout_width="match_parent"
+            android:layout_height="match_parent"
+            android:alpha="0.38"
+            android:contentDescription="Game Artwork"
+            android:scaleType="centerCrop" />
+
+        <View
+            android:layout_width="match_parent"
+            android:layout_height="match_parent"
+            android:background="#99060A0F" />
+
+        <LinearLayout
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_gravity="center"
+            android:background="@drawable/bg_quick_panel"
+            android:gravity="center_horizontal"
+            android:minWidth="340dp"
+            android:orientation="vertical"
+            android:padding="26dp">
+
+            <ProgressBar
+                android:layout_width="44dp"
+                android:layout_height="44dp"
+                android:indeterminateTint="#10B981" />
+
+            <TextView
+                android:id="@+id/loadingGameTitle"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="14dp"
+                android:text="Memulai Game..."
+                android:textColor="#FFFFFF"
+                android:textSize="19sp"
+                android:textStyle="bold" />
+
+            <TextView
+                android:id="@+id/loadingStatusText"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="6dp"
+                android:gravity="center"
+                android:maxWidth="360dp"
+                android:text="Mengautentikasi token xCloud..."
+                android:textColor="#94A3B8"
+                android:textSize="12.5sp" />
+
+            <Button
+                android:id="@+id/btnCancelLoading"
+                android:layout_width="wrap_content"
+                android:layout_height="40dp"
+                android:layout_marginTop="18dp"
+                android:backgroundTint="#33FFFFFF"
+                android:paddingStart="22dp"
+                android:paddingEnd="22dp"
+                android:text="Batal"
+                android:textAllCaps="false"
+                android:textColor="#FFFFFF"
+                android:textSize="12.5sp" />
+        </LinearLayout>
+    </FrameLayout>
+
+    <!-- 5. Glassmorphic Error Dialog Card -->
+    <FrameLayout
+        android:id="@+id/errorOverlay"
+        android:layout_width="match_parent"
+        android:layout_height="match_parent"
+        android:background="#CC05080C"
+        android:clickable="true"
+        android:focusable="true"
+        android:visibility="gone">
+
+        <LinearLayout
+            android:layout_width="420dp"
+            android:layout_height="wrap_content"
+            android:layout_gravity="center"
+            android:background="@drawable/bg_quick_panel"
+            android:gravity="center_horizontal"
+            android:orientation="vertical"
+            android:padding="24dp">
+
+            <TextView
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:text="Streaming Tidak Dapat Dimulai"
+                android:textColor="#FCA5A5"
+                android:textSize="17sp"
+                android:textStyle="bold" />
+
+            <TextView
+                android:id="@+id/errorDetailText"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="10dp"
+                android:gravity="center"
+                android:lineSpacingExtra="3dp"
+                android:text="Terjadi gangguan saat menghubungkan ke server Xbox Cloud."
+                android:textColor="#E2E8F0"
+                android:textSize="12.5sp" />
+
+            <LinearLayout
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="18dp"
+                android:orientation="horizontal">
+
+                <Button
+                    android:id="@+id/btnErrorRetry"
+                    android:layout_width="wrap_content"
+                    android:layout_height="40dp"
+                    android:layout_marginEnd="10dp"
+                    android:backgroundTint="#10B981"
+                    android:paddingStart="20dp"
+                    android:paddingEnd="20dp"
+                    android:text="Coba Lagi"
+                    android:textAllCaps="false"
+                    android:textColor="#041810"
+                    android:textSize="12.5sp"
+                    android:textStyle="bold" />
+
+                <Button
+                    android:id="@+id/btnErrorHome"
+                    android:layout_width="wrap_content"
+                    android:layout_height="40dp"
+                    android:backgroundTint="#33FFFFFF"
+                    android:paddingStart="18dp"
+                    android:paddingEnd="18dp"
+                    android:text="Kembali ke Beranda"
+                    android:textAllCaps="false"
+                    android:textColor="#FFFFFF"
+                    android:textSize="12.5sp" />
+            </LinearLayout>
+        </LinearLayout>
+    </FrameLayout>
+
+    <!-- 6. Quick Control Panel Scrim (tap outside untuk menutup panel) -->
+    <View
+        android:id="@+id/panelScrim"
+        android:layout_width="match_parent"
+        android:layout_height="match_parent"
+        android:background="#66000000"
+        android:visibility="gone" />
+
+    <!-- 7. Single Collapsed Edge Handle (SATU-SATUNYA kontrol tepi di kiri atas) -->
+    <TextView
+        android:id="@+id/edgeHandleTab"
+        android:layout_width="28dp"
+        android:layout_height="56dp"
+        android:layout_gravity="top|start"
+        android:layout_marginTop="16dp"
+        android:background="@drawable/bg_edge_handle"
+        android:clickable="true"
+        android:elevation="20dp"
+        android:focusable="true"
+        android:gravity="center"
+        android:text="›"
+        android:textColor="#E2E8F0"
+        android:textSize="22sp"
+        android:textStyle="bold" />
+
+    <!-- 8. Expanded Dark Glassmorphism Quick Control Panel (Top-Left) -->
+    <LinearLayout
+        android:id="@+id/quickControlPanel"
+        android:layout_width="336dp"
+        android:layout_height="wrap_content"
+        android:layout_gravity="top|start"
+        android:layout_marginStart="14dp"
+        android:layout_marginTop="14dp"
+        android:background="@drawable/bg_quick_panel"
+        android:clickable="true"
+        android:elevation="24dp"
+        android:focusable="true"
+        android:orientation="vertical"
+        android:padding="14dp"
+        android:visibility="gone">
+
+        <!-- Header -->
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:gravity="center_vertical"
+            android:orientation="horizontal">
+
+            <ImageView
+                android:layout_width="28dp"
+                android:layout_height="28dp"
+                android:contentDescription="xCloud Suite"
+                android:src="@mipmap/ic_launcher_round" />
+
+            <LinearLayout
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_marginStart="9dp"
+                android:layout_weight="1"
+                android:orientation="vertical">
+
+                <TextView
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:text="xCloud Suite"
+                    android:textColor="#FFFFFF"
+                    android:textSize="14sp"
+                    android:textStyle="bold" />
+
+                <TextView
+                    android:id="@+id/panelResFpsLabel"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:text="1080p 60FPS · Direct WebRTC"
+                    android:textColor="#34D399"
+                    android:textSize="10.5sp"
+                    android:textStyle="bold" />
+            </LinearLayout>
+
+            <TextView
+                android:id="@+id/btnCollapsePanel"
+                android:layout_width="32dp"
+                android:layout_height="32dp"
+                android:background="@drawable/bg_quick_tile"
+                android:clickable="true"
+                android:focusable="true"
+                android:gravity="center"
+                android:text="‹"
+                android:textColor="#FFFFFF"
+                android:textSize="19sp"
+                android:textStyle="bold" />
+        </LinearLayout>
+
+        <!-- 2x3 Grid Tombol Besar -->
+        <GridLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="12dp"
+            android:columnCount="3"
+            android:rowCount="2"
+            android:useDefaultMargins="false">
+
+            <TextView
+                android:id="@+id/tileHome"
+                android:layout_width="0dp"
+                android:layout_height="56dp"
+                android:layout_columnWeight="1"
+                android:layout_margin="3dp"
+                android:background="@drawable/bg_quick_tile"
+                android:clickable="true"
+                android:focusable="true"
+                android:gravity="center"
+                android:text="⌂\nBeranda"
+                android:textColor="#FFFFFF"
+                android:textSize="11sp"
+                android:textStyle="bold" />
+
+            <TextView
+                android:id="@+id/tileCodec"
+                android:layout_width="0dp"
+                android:layout_height="56dp"
+                android:layout_columnWeight="1"
+                android:layout_margin="3dp"
+                android:background="@drawable/bg_quick_tile"
+                android:clickable="true"
+                android:focusable="true"
+                android:gravity="center"
+                android:text="HD\nCodec: 1080p"
+                android:textColor="#38BDF8"
+                android:textSize="10.5sp"
+                android:textStyle="bold" />
+
+            <TextView
+                android:id="@+id/tileController"
+                android:layout_width="0dp"
+                android:layout_height="56dp"
+                android:layout_columnWeight="1"
+                android:layout_margin="3dp"
+                android:background="@drawable/bg_quick_tile"
+                android:clickable="true"
+                android:focusable="true"
+                android:gravity="center"
+                android:text="🎮\nKontroler"
+                android:textColor="#FFFFFF"
+                android:textSize="10.5sp"
+                android:textStyle="bold" />
+
+            <TextView
+                android:id="@+id/tileHud"
+                android:layout_width="0dp"
+                android:layout_height="56dp"
+                android:layout_columnWeight="1"
+                android:layout_margin="3dp"
+                android:background="@drawable/bg_quick_tile"
+                android:clickable="true"
+                android:focusable="true"
+                android:gravity="center"
+                android:text="📊\nStatistik HUD"
+                android:textColor="#34D399"
+                android:textSize="10.5sp"
+                android:textStyle="bold" />
+
+            <TextView
+                android:id="@+id/tileSettings"
+                android:layout_width="0dp"
+                android:layout_height="56dp"
+                android:layout_columnWeight="1"
+                android:layout_margin="3dp"
+                android:background="@drawable/bg_quick_tile"
+                android:clickable="true"
+                android:focusable="true"
+                android:gravity="center"
+                android:text="⚙\nPengaturan"
+                android:textColor="#FFFFFF"
+                android:textSize="10.5sp"
+                android:textStyle="bold" />
+
+            <TextView
+                android:id="@+id/tileCloseSession"
+                android:layout_width="0dp"
+                android:layout_height="56dp"
+                android:layout_columnWeight="1"
+                android:layout_margin="3dp"
+                android:background="@drawable/bg_quick_tile"
+                android:clickable="true"
+                android:focusable="true"
+                android:gravity="center"
+                android:text="✕\nTutup Sesi"
+                android:textColor="#FCA5A5"
+                android:textSize="10.5sp"
+                android:textStyle="bold" />
+        </GridLayout>
+
+        <!-- Sub-bar Edit Mode & KB+M -->
+        <LinearLayout
+            android:id="@+id/quickSubOptions"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="8dp"
+            android:orientation="horizontal"
+            android:visibility="gone">
+
+            <TextView
+                android:id="@+id/btnSubEditPad"
+                android:layout_width="0dp"
+                android:layout_height="32dp"
+                android:layout_marginEnd="4dp"
+                android:layout_weight="1"
+                android:background="@drawable/bg_quick_tile"
+                android:clickable="true"
+                android:focusable="true"
+                android:gravity="center"
+                android:text="Edit Posisi"
+                android:textColor="#E0F2FE"
+                android:textSize="10.5sp"
+                android:textStyle="bold" />
+
+            <TextView
+                android:id="@+id/btnSubKbm"
+                android:layout_width="0dp"
+                android:layout_height="32dp"
+                android:layout_marginStart="4dp"
+                android:layout_weight="1"
+                android:background="@drawable/bg_quick_tile"
+                android:clickable="true"
+                android:focusable="true"
+                android:gravity="center"
+                android:text="KB+M: OFF"
+                android:textColor="#E0F2FE"
+                android:textSize="10.5sp"
+                android:textStyle="bold" />
+        </LinearLayout>
+
+        <!-- Horizontal Slider: Volume Audio -->
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="10dp"
+            android:gravity="center_vertical"
+            android:orientation="horizontal">
+
+            <TextView
+                android:layout_width="58dp"
+                android:layout_height="wrap_content"
+                android:text="Volume"
+                android:textColor="#CBD5E1"
+                android:textSize="11sp"
+                android:textStyle="bold" />
+
+            <SeekBar
+                android:id="@+id/sliderVolume"
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_weight="1"
+                android:max="100"
+                android:progress="100"
+                android:progressTint="#10B981"
+                android:thumbTint="#34D399" />
+
+            <TextView
+                android:id="@+id/labelVolumeVal"
+                android:layout_width="34dp"
+                android:layout_height="wrap_content"
+                android:gravity="end"
+                android:text="100%"
+                android:textColor="#FFFFFF"
+                android:textSize="10.5sp" />
+        </LinearLayout>
+
+        <!-- Horizontal Slider: Kecerahan Layar -->
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="4dp"
+            android:gravity="center_vertical"
+            android:orientation="horizontal">
+
+            <TextView
+                android:layout_width="58dp"
+                android:layout_height="wrap_content"
+                android:text="Cahaya"
+                android:textColor="#CBD5E1"
+                android:textSize="11sp"
+                android:textStyle="bold" />
+
+            <SeekBar
+                android:id="@+id/sliderBrightness"
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_weight="1"
+                android:max="100"
+                android:progress="85"
+                android:progressTint="#38BDF8"
+                android:thumbTint="#7DD3FC" />
+
+            <TextView
+                android:id="@+id/labelBrightnessVal"
+                android:layout_width="34dp"
+                android:layout_height="wrap_content"
+                android:gravity="end"
+                android:text="85%"
+                android:textColor="#FFFFFF"
+                android:textSize="10.5sp" />
+        </LinearLayout>
+
+        <!-- Status Pill Bawah -->
+        <TextView
+            android:id="@+id/panelStatusPill"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="10dp"
+            android:background="@drawable/bg_status_pill_green"
+            android:gravity="center"
+            android:paddingTop="6dp"
+            android:paddingBottom="6dp"
+            android:text="Menghubungkan • Latensi: —"
+            android:textColor="#A7F3D0"
+            android:textSize="11sp"
+            android:textStyle="bold" />
+    </LinearLayout>
+
+</FrameLayout>

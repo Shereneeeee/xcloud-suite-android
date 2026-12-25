@@ -368,7 +368,18 @@ class XCloudAuthClient(private val context: Context) {
             val raw = prefs.getString("xncConfig", null)
                 ?: context.getSharedPreferences("xcloud_suite_ext_storage", Context.MODE_PRIVATE).getString("xncConfig", null)
                 ?: return ""
-            val cfg = JSONObject(raw)
+            val trimmed = raw.trim()
+            val cfg = if (trimmed.startsWith("[")) {
+                val arr = org.json.JSONArray(trimmed)
+                if (arr.length() == 0) return ""
+                when (val first = arr.get(0)) {
+                    is JSONObject -> first
+                    is String -> JSONObject(first)
+                    else -> return ""
+                }
+            } else {
+                JSONObject(trimmed)
+            }
             if (!cfg.optBoolean("regionBypass", false)) return ""
             val customIp = cfg.optString("customIp", "").trim()
             if (customIp.isNotEmpty()) return customIp

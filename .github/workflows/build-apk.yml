@@ -5,6 +5,9 @@ on:
     branches: [ "main" ]
   workflow_dispatch:
 
+permissions:
+  contents: write
+
 jobs:
   build-debug:
     runs-on: ubuntu-latest
@@ -29,9 +32,11 @@ jobs:
       - name: Assemble Debug APK
         run: gradle assembleDebug --stacktrace --no-daemon
 
-      - name: Upload APK Artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: xcloud-suite-direct-debug-apk
-          path: app/build/outputs/apk/debug/*.apk
-          if-no-files-found: error
+      - name: Upload Debug APK to Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          APK=$(find . -path "*/build/outputs/apk/debug/*.apk" | head -n 1)
+          [ -n "$APK" ] || { echo "ERROR: APK tidak ditemukan!"; exit 1; }
+          gh release delete latest --yes --cleanup-tag 2>/dev/null || true
+          gh release create latest "$APK" --title "Latest Debug Build" --notes "Commit ${{ github.sha }}" --latest

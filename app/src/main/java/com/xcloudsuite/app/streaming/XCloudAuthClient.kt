@@ -366,7 +366,7 @@ class XCloudAuthClient(private val context: Context) {
     private fun resolveRegionBypassIp(): String {
         return try {
             val raw = prefs.getString("xncConfig", null)
-                ?: context.getSharedPreferences("xcloud_suite_storage", Context.MODE_PRIVATE).getString("xncConfig", null)
+                ?: context.getSharedPreferences("xcloud_suite_ext_storage", Context.MODE_PRIVATE).getString("xncConfig", null)
                 ?: return ""
             val cfg = JSONObject(raw)
             if (!cfg.optBoolean("regionBypass", false)) return ""

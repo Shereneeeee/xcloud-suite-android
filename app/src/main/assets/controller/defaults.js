@@ -330,3 +330,27 @@ if (!globalThis.__XVC_DEFAULTS_READY_V103__) {
     return merged;
   };
 }
+
+
+if (!Array.isArray(globalThis.XVC_BUTTON_OPTIONS)) {
+  globalThis.XVC_BUTTON_OPTIONS = [
+    { id: '', label: 'Tidak ada' },
+    { id: 'A', label: 'A' },
+    { id: 'B', label: 'B' },
+    { id: 'X', label: 'X' },
+    { id: 'Y', label: 'Y' },
+    { id: 'LB', label: 'LB' },
+    { id: 'RB', label: 'RB' },
+    { id: 'LT', label: 'LT' },
+    { id: 'RT', label: 'RT' },
+    { id: 'LS', label: 'LS (L3)' },
+    { id: 'RS', label: 'RS (R3)' },
+    { id: 'View', label: 'View / Back' },
+    { id: 'Menu', label: 'Menu / Start' },
+    { id: 'Xbox', label: 'Xbox Guide' },
+    { id: 'DpadUp', label: 'D-Pad Up' },
+    { id: 'DpadDown', label: 'D-Pad Down' },
+    { id: 'DpadLeft', label: 'D-Pad Left' },
+    { id: 'DpadRight', label: 'D-Pad Right' }
+  ];
+}

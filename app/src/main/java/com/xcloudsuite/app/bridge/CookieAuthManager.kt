@@ -127,7 +127,7 @@ class CookieAuthManager {
                     Triple("JSON Cookie Export", out, null)
                 }
             } catch (_: Exception) {
-                Triple("JSON", emptyList(), "Struktur JSON tidak dikenali. Gunakan array cookie [{ "name": ..., "value": ..., "domain": ... }].")
+                Triple("JSON", emptyList(), "Struktur JSON tidak dikenali. Gunakan array cookie [{ \"name\": ..., \"value\": ..., \"domain\": ... }].")
             }
         }
 

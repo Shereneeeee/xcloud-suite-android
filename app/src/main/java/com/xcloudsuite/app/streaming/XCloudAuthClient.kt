@@ -363,6 +363,29 @@ class XCloudAuthClient(private val context: Context) {
         }
     }
 
+    private fun resolveRegionBypassIp(): String {
+        return try {
+            val raw = prefs.getString("xncConfig", null)
+                ?: context.getSharedPreferences("xcloud_suite_storage", Context.MODE_PRIVATE).getString("xncConfig", null)
+                ?: return ""
+            val cfg = JSONObject(raw)
+            if (!cfg.optBoolean("regionBypass", false)) return ""
+            val customIp = cfg.optString("customIp", "").trim()
+            if (customIp.isNotEmpty()) return customIp
+            when (cfg.optString("regionPreset", "sg").lowercase()) {
+                "jp", "japan" -> "13.78.0.10"
+                "us", "usa" -> "13.64.0.10"
+                "kr", "korea" -> "52.141.0.10"
+                "uk", "gb" -> "51.104.0.10"
+                "de", "eu" -> "13.80.0.10"
+                "au" -> "13.70.0.10"
+                else -> "13.76.0.10"
+            }
+        } catch (_: Exception) {
+            ""
+        }
+    }
+
     private fun exchangeGsToken(
         xstsToken: String,
         offeringId: String,
@@ -374,18 +397,22 @@ class XCloudAuthClient(private val context: Context) {
                 put("token", xstsToken)
                 put("offeringId", offeringId)
             }
-            val req = Request.Builder()
+            val reqBuilder = Request.Builder()
                 .url(endpoint)
                 .post(payload.toString().toRequestBody(JSON_MEDIA))
                 .addHeader("Content-Type", "application/json")
                 .addHeader("Accept", "application/json")
-                .build()
+            val spoofIp = resolveRegionBypassIp()
+            if (spoofIp.isNotEmpty()) {
+                reqBuilder.addHeader("X-Forwarded-For", spoofIp)
+            }
+            val req = reqBuilder.build()
 
             http.newCall(req).execute().use { resp ->
                 val text = resp.body?.string().orEmpty()
                 if (!resp.isSuccessful) {
                     val hint = when (resp.code) {
-                        401, 403 -> "Akun ini belum memiliki akses Xbox Cloud Gaming / Game Pass Ultimate untuk offering '$offeringId' (atau region tidak didukung)."
+                        401, 403 -> "Akses ditolak untuk offering '$offeringId' (HTTP ${resp.code}, bypass=${if (spoofIp.isNotEmpty()) spoofIp else "OFF"}). Detail: ${text.take(180)}"
                         404 -> "Endpoint offering '$offeringId' tidak tersedia."
                         else -> "Server xCloud menolak login (HTTP ${resp.code})."
                     }

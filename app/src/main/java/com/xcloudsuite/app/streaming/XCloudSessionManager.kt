@@ -10,6 +10,7 @@ import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONArray
 import org.json.JSONObject
+import com.xcloudsuite.app.bridge.DnrRuleInterceptor
 import java.util.TimeZone
 import java.util.UUID
 import java.util.concurrent.TimeUnit
@@ -24,7 +25,8 @@ import java.util.concurrent.TimeUnit
  */
 class XCloudSessionManager(
     private val baseUrl: String,
-    private val gsToken: String
+    private val gsToken: String,
+    private val bypassConfig: DnrRuleInterceptor.BypassConfig? = null
 ) {
 
     data class SessionStateUpdate(
@@ -37,7 +39,7 @@ class XCloudSessionManager(
     )
 
     companion object {
-        private const val TAG = "XCloudSessionManager"
+        private const val TAG = "xCS-Session"
         private val JSON_MEDIA = "application/json; charset=utf-8".toMediaType()
     }
 
@@ -55,9 +57,30 @@ class XCloudSessionManager(
         get() = baseUrl.trimEnd('/')
 
     private fun Request.Builder.withAuth(): Request.Builder {
-        return addHeader("Authorization", "Bearer $gsToken")
+        addHeader("Authorization", "Bearer $gsToken")
             .addHeader("Accept", "application/json")
-            .addHeader("X-MS-Device-Info", """{"appInfo":{"env":{"clientAppId":"www.xbox.com","clientAppType":"browser","clientAppVersion":"21.0.25","clientSdkVersion":"8.5.3","httpEnvironment":"prod","sdkInstallId":""}},"dev":{"hw":{"make":"Microsoft","model":"unknown","sdktype":"web"},"os":{"name":"windows","ver":"22631.2715","platform":"desktop"},"displayInfo":{"dimensions":{"widthInPixels":1920,"heightInPixels":1080},"pixelDensity":{"dpiX":2,"dpiY":2}}}}""")
+            .addHeader("Cache-Control", "no-store, must-revalidate, no-cache")
+            .addHeader("x-gssv-client", "XboxComBrowser")
+            .addHeader("Origin", "https://www.xbox.com")
+            .addHeader("Referer", "https://www.xbox.com/")
+            .addHeader(
+                "X-MS-Device-Info",
+                """{"appInfo":{"env":{"clientAppId":"www.xbox.com","clientAppType":"browser","clientAppVersion":"21.0.25","clientSdkVersion":"8.5.3","httpEnvironment":"prod","sdkInstallId":""}},"dev":{"hw":{"make":"Microsoft","model":"unknown","sdktype":"web"},"os":{"name":"windows","ver":"22631.2715","platform":"desktop"},"displayInfo":{"dimensions":{"widthInPixels":1920,"heightInPixels":1080},"pixelDensity":{"dpiX":2,"dpiY":2}}}}"""
+            )
+        val bp = bypassConfig
+        if (bp != null) {
+            addHeader("User-Agent", bp.uaProfile.userAgent)
+            addHeader("Accept-Language", DnrRuleInterceptor.resolveAcceptLanguage(bp.regionPreset))
+            if (bp.uaActive) {
+                addHeader("sec-ch-ua-mobile", bp.uaProfile.secChUaMobile)
+                addHeader("sec-ch-ua-platform", bp.uaProfile.secChUaPlatform)
+                bp.uaProfile.secChUa?.let { addHeader("sec-ch-ua", it) }
+            }
+            if (bp.effectiveIp.isNotEmpty()) {
+                addHeader("X-Forwarded-For", bp.effectiveIp)
+            }
+        }
+        return this
     }
 
     /**

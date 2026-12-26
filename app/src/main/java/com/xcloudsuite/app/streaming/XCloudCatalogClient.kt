@@ -2,6 +2,7 @@ package com.xcloudsuite.app.streaming
 
 import android.content.Context
 import android.util.Log
+import com.xcloudsuite.app.bridge.DnrRuleInterceptor
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
@@ -19,7 +20,7 @@ import java.util.concurrent.TimeUnit
 class XCloudCatalogClient(private val context: Context) {
 
     companion object {
-        private const val TAG = "XCloudCatalogClient"
+        private const val TAG = "xCS-Catalog"
         private const val DISPLAY_CATALOG_URL = "https://displaycatalog.mp.microsoft.com/v7.0/products"
     }
 
@@ -48,12 +49,18 @@ class XCloudCatalogClient(private val context: Context) {
 
         if (baseUrl.isNotBlank() && gsToken.isNotBlank()) {
             try {
-                val req = Request.Builder()
+                val bypass = DnrRuleInterceptor.resolveBypassConfig(context)
+                val reqBuilder = Request.Builder()
                     .url("${baseUrl.trimEnd('/')}/v2/titles")
                     .addHeader("Authorization", "Bearer $gsToken")
                     .addHeader("Accept", "application/json")
+                    .addHeader("x-gssv-client", "XboxComBrowser")
+                    .addHeader("User-Agent", bypass.uaProfile.userAgent)
                     .get()
-                    .build()
+                if (bypass.effectiveIp.isNotEmpty()) {
+                    reqBuilder.addHeader("X-Forwarded-For", bypass.effectiveIp)
+                }
+                val req = reqBuilder.build()
                 http.newCall(req).execute().use { resp ->
                     if (resp.isSuccessful) {
                         val json = JSONObject(resp.body?.string().orEmpty())

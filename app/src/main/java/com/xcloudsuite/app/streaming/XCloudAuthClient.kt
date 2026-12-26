@@ -6,6 +6,8 @@ import android.util.Log
 import android.webkit.CookieManager
 import androidx.security.crypto.EncryptedSharedPreferences
 import androidx.security.crypto.MasterKey
+import com.xcloudsuite.app.bridge.DeviceCodeAuthClient
+import com.xcloudsuite.app.bridge.DnrRuleInterceptor
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import okhttp3.FormBody
@@ -18,11 +20,11 @@ import org.json.JSONObject
 import java.util.concurrent.TimeUnit
 
 /**
- * Pipeline autentikasi & pertukaran token native xCloud (ala XStreaming):
- * 1) Microsoft Access Token (OAuth / Device Code / Cookie extraction)
+ * Pipeline autentikasi & pertukaran token native xCloud:
+ * 1) Microsoft Access Token (OAuth WebView / Device Code / Cookie extraction)
  * 2) Xbox Live User Token (user.auth.xboxlive.com/user/authenticate)
- * 3) XSTS GSSV Token (xsts.auth.xboxlive.com/xsts/authorize)
- * 4) xCloud GS Token & Offering Regions (xgpuweb / xgpuwebf2p)
+ * 3) XSTS GSSV Token (xsts.auth.xboxlive.com/xsts/authorize, relyingParty=http://gssv.xboxlive.com/)
+ * 4) xCloud GS Token & Offering Regions (xgpuweb / xgpuwebf2p) dengan header bypass region + UA terpadu
  */
 class XCloudAuthClient(private val context: Context) {
 
@@ -43,20 +45,46 @@ class XCloudAuthClient(private val context: Context) {
         val xuid: String = ""
     )
 
+    data class AttemptInfo(
+        val offeringId: String,
+        val httpCode: Int,
+        val bypassIp: String,
+        val uaLabel: String,
+        val detail: String,
+        val ok: Boolean
+    ) {
+        fun toJson(): JSONObject = JSONObject().apply {
+            put("offeringId", offeringId)
+            put("httpCode", httpCode)
+            put("bypassIp", bypassIp.ifEmpty { "OFF" })
+            put("uaLabel", uaLabel)
+            put("detail", detail)
+            put("ok", ok)
+        }
+    }
+
     data class AuthResult<T>(
         val ok: Boolean,
         val data: T? = null,
-        val errorMessage: String = ""
+        val errorMessage: String = "",
+        val httpCode: Int = 0,
+        val offeringId: String = "",
+        val bypassIp: String = "",
+        val uaLabel: String = "",
+        val rawDetail: String = "",
+        val attempts: List<AttemptInfo> = emptyList()
     )
 
     companion object {
-        private const val TAG = "XCloudAuthClient"
+        private const val TAG = "xCS-Auth"
         private const val PREFS_NAME = "xcloud_direct_tokens_secure"
         private const val PREFS_FALLBACK = "xcloud_direct_tokens_fallback"
 
         private const val KEY_MS_ACCESS = "ms_access_token"
         private const val KEY_MS_REFRESH = "ms_refresh_token"
         private const val KEY_MS_EXP = "ms_expires_at"
+        private const val KEY_MS_CLIENT_ID = "ms_client_id"
+        private const val KEY_MS_AUTH_SOURCE = "ms_auth_source"
         private const val KEY_XBL_TOKEN = "xbl_user_token"
         private const val KEY_XBL_UHS = "xbl_uhs"
         private const val KEY_XSTS_GSSV = "xsts_gssv_token"
@@ -71,13 +99,14 @@ class XCloudAuthClient(private val context: Context) {
         private const val KEY_GAMERTAG = "gamertag"
         private const val KEY_XUID = "xuid"
 
-        private const val MS_TOKEN_URL = "https://login.microsoftonline.com/consumers/oauth2/v2.0/token"
+        private const val MS_TOKEN_URL_V2 = "https://login.microsoftonline.com/consumers/oauth2/v2.0/token"
+        private const val MS_TOKEN_URL_LIVE = "https://login.live.com/oauth20_token.srf"
         private const val XBL_AUTH_URL = "https://user.auth.xboxlive.com/user/authenticate"
         private const val XSTS_AUTH_URL = "https://xsts.auth.xboxlive.com/xsts/authorize"
         private const val GSSV_LOGIN_GPU = "https://xgpuweb.gssv-play-prod.xboxlive.com/v2/login/user"
         private const val GSSV_LOGIN_F2P = "https://xgpuwebf2p.gssv-play-prod.xboxlive.com/v2/login/user"
 
-        private const val DEFAULT_CLIENT_ID = "00000000402b5328"
+        const val LIVE_OAUTH_CLIENT_ID = "00000000402b5328"
         private const val FIVE_MIN_MS = 5 * 60 * 1000L
 
         private val JSON_MEDIA = "application/json; charset=utf-8".toMediaType()
@@ -112,15 +141,19 @@ class XCloudAuthClient(private val context: Context) {
         refreshToken: String,
         expiresAtMs: Long,
         gamertag: String = "",
-        xuid: String = ""
+        xuid: String = "",
+        clientId: String = LIVE_OAUTH_CLIENT_ID,
+        authSource: String = "microsoft_webview"
     ) {
         prefs.edit().apply {
             putString(KEY_MS_ACCESS, accessToken)
             if (refreshToken.isNotEmpty()) putString(KEY_MS_REFRESH, refreshToken)
             putLong(KEY_MS_EXP, expiresAtMs)
+            putString(KEY_MS_CLIENT_ID, clientId.ifBlank { LIVE_OAUTH_CLIENT_ID })
+            putString(KEY_MS_AUTH_SOURCE, authSource.ifBlank { "microsoft_webview" })
             if (gamertag.isNotEmpty()) putString(KEY_GAMERTAG, gamertag)
             if (xuid.isNotEmpty()) putString(KEY_XUID, xuid)
-        }.apply()
+        }.commit()
     }
 
     fun saveWebViewGsTokenIfPresent(token: String, baseUrl: String = "", offeringId: String = "xgpuweb") {
@@ -131,11 +164,11 @@ class XCloudAuthClient(private val context: Context) {
             putString(KEY_GS_BASE_URL, effectiveBase.trimEnd('/'))
             putString(KEY_GS_OFFERING, offeringId)
             putLong(KEY_GS_EXP, System.currentTimeMillis() + 3 * 60 * 60 * 1000L)
-        }.apply()
+        }.commit()
     }
 
     fun clearAllTokens() {
-        prefs.edit().clear().apply()
+        prefs.edit().clear().commit()
     }
 
     fun getGamertag(): String = prefs.getString(KEY_GAMERTAG, "").orEmpty()
@@ -146,14 +179,87 @@ class XCloudAuthClient(private val context: Context) {
     }
 
     /**
+     * Terapkan header bypass region (X-Forwarded-For) + UA + Client Hints + x-gssv-client secara konsisten.
+     */
+    private fun applyGssvHeaders(builder: Request.Builder, bypass: DnrRuleInterceptor.BypassConfig): Request.Builder {
+        builder.addHeader("Content-Type", "application/json")
+            .addHeader("Accept", "application/json")
+            .addHeader("Cache-Control", "no-store, must-revalidate, no-cache")
+            .addHeader("x-gssv-client", "XboxComBrowser")
+            .addHeader("Origin", "https://www.xbox.com")
+            .addHeader("Referer", "https://www.xbox.com/")
+            .addHeader("User-Agent", bypass.uaProfile.userAgent)
+            .addHeader("Accept-Language", DnrRuleInterceptor.resolveAcceptLanguage(bypass.regionPreset))
+
+        if (bypass.uaActive) {
+            builder.addHeader("sec-ch-ua-mobile", bypass.uaProfile.secChUaMobile)
+            builder.addHeader("sec-ch-ua-platform", bypass.uaProfile.secChUaPlatform)
+            bypass.uaProfile.secChUa?.let { builder.addHeader("sec-ch-ua", it) }
+        }
+        if (bypass.effectiveIp.isNotEmpty()) {
+            builder.addHeader("X-Forwarded-For", bypass.effectiveIp)
+        }
+        return builder
+    }
+
+    /**
+     * Diagnostik live bypass region ke endpoint GSSV tanpa mencetak token/cookie apa pun.
+     */
+    suspend fun testGssvBypass(): JSONObject = withContext(Dispatchers.IO) {
+        val bypass = DnrRuleInterceptor.resolveBypassConfig(context)
+        val result = JSONObject().apply {
+            put("enabled", bypass.enabled)
+            put("regionBypass", bypass.regionBypass)
+            put("regionPreset", bypass.regionPreset)
+            put("effectiveIp", bypass.effectiveIp.ifEmpty { "OFF" })
+            put("uaLabel", bypass.uaProfile.label)
+            put("activeRules", bypass.activeRules)
+        }
+
+        val xstsRes = resolveValidXstsGssvToken()
+        if (!xstsRes.ok || xstsRes.data == null) {
+            result.put("ok", false)
+            result.put("stage", "Auth/XSTS")
+            result.put("summary", xstsRes.errorMessage)
+            result.put("attempts", JSONArray())
+            return@withContext result
+        }
+
+        val attempts = mutableListOf<AttemptInfo>()
+        val gpu = exchangeGsToken(xstsRes.data, "xgpuweb", GSSV_LOGIN_GPU, bypass.regionPreset, bypass)
+        attempts.addAll(gpu.attempts)
+        val f2p = exchangeGsToken(xstsRes.data, "xgpuwebf2p", GSSV_LOGIN_F2P, bypass.regionPreset, bypass)
+        attempts.addAll(f2p.attempts)
+
+        val anyOk = gpu.ok || f2p.ok
+        result.put("ok", anyOk)
+        result.put("stage", "GSSV")
+        result.put("gpuOk", gpu.ok)
+        result.put("f2pOk", f2p.ok)
+        result.put("attempts", JSONArray().apply { attempts.forEach { put(it.toJson()) } })
+        result.put(
+            "summary",
+            when {
+                gpu.ok && f2p.ok -> "Sukses! Kedua offering (xgpuweb & xgpuwebf2p) menerima bypass=${bypass.effectiveIp.ifEmpty { "OFF" }}."
+                gpu.ok -> "xgpuweb OK (HTTP 200), xgpuwebf2p HTTP ${f2p.httpCode}."
+                f2p.ok -> "xgpuwebf2p OK (HTTP 200). xgpuweb ditolak (HTTP ${gpu.httpCode}, biasanya butuh Game Pass Ultimate)."
+                else -> "Keduanya gagal — xgpuweb: HTTP ${gpu.httpCode} | xgpuwebf2p: HTTP ${f2p.httpCode} (bypass=${bypass.effectiveIp.ifEmpty { "OFF" }})."
+            }
+        )
+        result
+    }
+
+    /**
      * Memastikan token xCloud GS valid (auto-refresh jika sisa < 5 menit).
-     * Untuk game F2P (mis. Fortnite), otomatis menggunakan offering `xgpuwebf2p`.
+     * Untuk game F2P (mis. Fortnite), menggunakan offering `xgpuwebf2p`.
      */
     suspend fun ensureGsSession(
         isF2P: Boolean = false,
         preferredRegionKey: String = ""
     ): AuthResult<GsSession> = withContext(Dispatchers.IO) {
         val now = System.currentTimeMillis()
+        val bypass = DnrRuleInterceptor.resolveBypassConfig(context)
+        val effRegion = preferredRegionKey.ifBlank { bypass.regionPreset }
 
         // 1. Cek cache token yang masih segar (>= 5 menit)
         if (isF2P) {
@@ -171,7 +277,10 @@ class XCloudAuthClient(private val context: Context) {
                         expiresAtMs = f2pExp,
                         gamertag = getGamertag(),
                         xuid = prefs.getString(KEY_XUID, "").orEmpty()
-                    )
+                    ),
+                    offeringId = "xgpuwebf2p",
+                    bypassIp = bypass.effectiveIp,
+                    uaLabel = bypass.uaProfile.label
                 )
             }
         } else {
@@ -184,17 +293,92 @@ class XCloudAuthClient(private val context: Context) {
                     data = GsSession(
                         gsToken = gsToken,
                         offeringId = prefs.getString(KEY_GS_OFFERING, "xgpuweb") ?: "xgpuweb",
-                        baseUrl = resolveBestBaseUrl(getCachedRegions(), preferredRegionKey).ifEmpty { gsBase },
+                        baseUrl = resolveBestBaseUrl(getCachedRegions(), effRegion).ifEmpty { gsBase },
                         regions = getCachedRegions(),
                         expiresAtMs = gsExp,
                         gamertag = getGamertag(),
                         xuid = prefs.getString(KEY_XUID, "").orEmpty()
-                    )
+                    ),
+                    offeringId = prefs.getString(KEY_GS_OFFERING, "xgpuweb") ?: "xgpuweb",
+                    bypassIp = bypass.effectiveIp,
+                    uaLabel = bypass.uaProfile.label
                 )
             }
         }
 
-        // 2. Pastikan Microsoft Access Token tersedia (refresh bila perlu)
+        // 2. Fallback langsung JWT gsToken dari CookieManager bila ada
+        val cookieToken = if (prefs.getString(KEY_MS_ACCESS, "").isNullOrEmpty()) {
+            extractTokenFromXboxCookies()
+        } else null
+        if (cookieToken != null && cookieToken.startsWith("eyJ")) {
+            saveWebViewGsTokenIfPresent(cookieToken)
+            return@withContext AuthResult(
+                ok = true,
+                data = GsSession(
+                    gsToken = cookieToken,
+                    offeringId = if (isF2P) "xgpuwebf2p" else "xgpuweb",
+                    baseUrl = if (isF2P) "https://xgpuwebf2p.gssv-play-prod.xboxlive.com"
+                    else "https://xgpuweb.gssv-play-prod.xboxlive.com",
+                    regions = getCachedRegions(),
+                    expiresAtMs = now + 3600_000L,
+                    gamertag = getGamertag()
+                ),
+                offeringId = if (isF2P) "xgpuwebf2p" else "xgpuweb",
+                bypassIp = bypass.effectiveIp,
+                uaLabel = bypass.uaProfile.label
+            )
+        }
+
+        // 3. Ambil / tukar XSTS GSSV token
+        val xstsRes = resolveValidXstsGssvToken(cookieFallback = cookieToken)
+        if (!xstsRes.ok || xstsRes.data == null) {
+            return@withContext AuthResult(
+                ok = false,
+                errorMessage = xstsRes.errorMessage,
+                httpCode = xstsRes.httpCode,
+                bypassIp = bypass.effectiveIp,
+                uaLabel = bypass.uaProfile.label
+            )
+        }
+        val xstsToken = xstsRes.data
+
+        // 4. Tukar ke xCloud GS Token (GPU Ultimate atau fallback F2P)
+        val primaryOffering = if (isF2P) "xgpuwebf2p" else "xgpuweb"
+        val primaryEndpoint = if (isF2P) GSSV_LOGIN_F2P else GSSV_LOGIN_GPU
+
+        val primaryRes = exchangeGsToken(xstsToken, primaryOffering, primaryEndpoint, effRegion, bypass)
+        if (primaryRes.ok) return@withContext primaryRes
+
+        if (!isF2P) {
+            Log.w(TAG, "Primary xgpuweb failed (HTTP ${primaryRes.httpCode}, bypass=${bypass.effectiveIp.ifEmpty { "OFF" }}); trying xgpuwebf2p fallback.")
+            val fallbackRes = exchangeGsToken(xstsToken, "xgpuwebf2p", GSSV_LOGIN_F2P, effRegion, bypass)
+            if (fallbackRes.ok) return@withContext fallbackRes
+
+            val combinedAttempts = primaryRes.attempts + fallbackRes.attempts
+            val combinedMsg = buildString {
+                append("Gagal autentikasi xCloud GSSV (bypass=")
+                append(bypass.effectiveIp.ifEmpty { "OFF" })
+                append(", UA=").append(bypass.uaProfile.label).append(").\n")
+                append("• xgpuweb: HTTP ").append(primaryRes.httpCode).append(" — ").append(primaryRes.rawDetail.ifEmpty { primaryRes.errorMessage }).append("\n")
+                append("• xgpuwebf2p: HTTP ").append(fallbackRes.httpCode).append(" — ").append(fallbackRes.rawDetail.ifEmpty { fallbackRes.errorMessage })
+            }
+            return@withContext AuthResult(
+                ok = false,
+                errorMessage = combinedMsg,
+                httpCode = fallbackRes.httpCode.takeIf { it != 0 } ?: primaryRes.httpCode,
+                offeringId = "${primaryRes.offeringId}+${fallbackRes.offeringId}",
+                bypassIp = bypass.effectiveIp,
+                uaLabel = bypass.uaProfile.label,
+                rawDetail = fallbackRes.rawDetail.ifEmpty { primaryRes.rawDetail },
+                attempts = combinedAttempts
+            )
+        }
+
+        return@withContext primaryRes
+    }
+
+    private fun resolveValidXstsGssvToken(cookieFallback: String? = null): AuthResult<String> {
+        val now = System.currentTimeMillis()
         var msAccess = prefs.getString(KEY_MS_ACCESS, "").orEmpty()
         val msRefresh = prefs.getString(KEY_MS_REFRESH, "").orEmpty()
         val msExp = prefs.getLong(KEY_MS_EXP, 0L)
@@ -203,91 +387,78 @@ class XCloudAuthClient(private val context: Context) {
             val refreshed = refreshMicrosoftAccessToken(msRefresh)
             if (refreshed.ok && refreshed.data != null) {
                 msAccess = refreshed.data
+            } else {
+                Log.w(TAG, "Token refresh failed: ${refreshed.errorMessage}")
             }
         }
 
-        // 3. Fallback: ekstrak token / cookie dari CookieManager (untuk login Cookie JS / WebView OAuth)
-        if (msAccess.isEmpty()) {
-            val extracted = extractTokenFromXboxCookies()
-            if (extracted != null) {
-                if (extracted.startsWith("eyJ")) {
-                    // Langsung token GS / JWT
-                    saveWebViewGsTokenIfPresent(extracted)
-                    return@withContext AuthResult(
-                        ok = true,
-                        data = GsSession(
-                            gsToken = extracted,
-                            offeringId = if (isF2P) "xgpuwebf2p" else "xgpuweb",
-                            baseUrl = if (isF2P) "https://xgpuwebf2p.gssv-play-prod.xboxlive.com"
-                            else "https://xgpuweb.gssv-play-prod.xboxlive.com",
-                            regions = getCachedRegions(),
-                            expiresAtMs = now + 3600_000L,
-                            gamertag = getGamertag()
-                        )
-                    )
-                }
-                msAccess = extracted
-            }
+        if (msAccess.isEmpty() && !cookieFallback.isNullOrEmpty()) {
+            msAccess = cookieFallback
+        } else if (msAccess.isEmpty()) {
+            msAccess = extractTokenFromXboxCookies().orEmpty()
         }
 
         if (msAccess.isEmpty()) {
-            return@withContext AuthResult(
+            return AuthResult(
                 ok = false,
-                errorMessage = "Token Microsoft/xCloud tidak ditemukan. Silakan login ulang menggunakan Code Link Microsoft atau Microsoft WebView OAuth agar Direct WebRTC Streaming mendapatkan token akses resmi."
+                errorMessage = "Token Microsoft/xCloud tidak ditemukan. Silakan login menggunakan Code Link Microsoft atau Login via Microsoft agar Direct WebRTC Streaming memperoleh token akses resmi."
             )
         }
 
-        // 4. Tukar ke Xbox Live User Token
         val xblRes = exchangeXblUserToken(msAccess)
         if (!xblRes.ok || xblRes.data == null) {
-            return@withContext AuthResult(ok = false, errorMessage = xblRes.errorMessage)
+            return AuthResult(ok = false, errorMessage = xblRes.errorMessage, httpCode = xblRes.httpCode)
         }
         val (userToken, uhs) = xblRes.data
-        prefs.edit().putString(KEY_XBL_TOKEN, userToken).putString(KEY_XBL_UHS, uhs).apply()
+        prefs.edit().putString(KEY_XBL_TOKEN, userToken).putString(KEY_XBL_UHS, uhs).commit()
 
-        // 5. Tukar ke XSTS GSSV Token (Cloud Gaming)
         val xstsRes = exchangeXstsGssvToken(userToken)
         if (!xstsRes.ok || xstsRes.data == null) {
-            return@withContext AuthResult(ok = false, errorMessage = xstsRes.errorMessage)
+            return AuthResult(ok = false, errorMessage = xstsRes.errorMessage, httpCode = xstsRes.httpCode)
         }
         val xstsToken = xstsRes.data
-        prefs.edit().putString(KEY_XSTS_GSSV, xstsToken).apply()
-
-        // 6. Tukar ke xCloud GS Token (GPU Ultimate atau fallback F2P)
-        val primaryOffering = if (isF2P) "xgpuwebf2p" else "xgpuweb"
-        val primaryEndpoint = if (isF2P) GSSV_LOGIN_F2P else GSSV_LOGIN_GPU
-
-        var gsRes = exchangeGsToken(xstsToken, primaryOffering, primaryEndpoint, preferredRegionKey)
-        if (!gsRes.ok && !isF2P) {
-            Log.w(TAG, "Primary xgpuweb login failed (${gsRes.errorMessage}); trying F2P fallback.")
-            gsRes = exchangeGsToken(xstsToken, "xgpuwebf2p", GSSV_LOGIN_F2P, preferredRegionKey)
-        }
-        return@withContext gsRes
+        prefs.edit().putString(KEY_XSTS_GSSV, xstsToken).commit()
+        return AuthResult(ok = true, data = xstsToken)
     }
 
     private fun refreshMicrosoftAccessToken(refreshToken: String): AuthResult<String> {
+        val storedClientId = prefs.getString(KEY_MS_CLIENT_ID, LIVE_OAUTH_CLIENT_ID).orEmpty().ifBlank { LIVE_OAUTH_CLIENT_ID }
+        val authSource = prefs.getString(KEY_MS_AUTH_SOURCE, "").orEmpty()
+        val isDeviceCode = authSource == "device_code" || storedClientId == DeviceCodeAuthClient.CLIENT_ID
+        val tokenUrl = if (isDeviceCode) MS_TOKEN_URL_V2 else MS_TOKEN_URL_LIVE
+        val scope = if (isDeviceCode) DeviceCodeAuthClient.SCOPE else "XboxLive.signin offline_access"
+
         return try {
             val form = FormBody.Builder()
-                .add("client_id", DEFAULT_CLIENT_ID)
+                .add("client_id", storedClientId)
                 .add("grant_type", "refresh_token")
                 .add("refresh_token", refreshToken)
-                .add("scope", "XboxLive.signin offline_access")
+                .add("scope", scope)
                 .build()
-            val req = Request.Builder().url(MS_TOKEN_URL).post(form).build()
+            val req = Request.Builder().url(tokenUrl).post(form).addHeader("Accept", "application/json").build()
             http.newCall(req).execute().use { resp ->
                 val body = resp.body?.string().orEmpty()
                 if (!resp.isSuccessful) {
-                    return AuthResult(false, errorMessage = "Gagal memperbarui token Microsoft (HTTP ${resp.code}).")
+                    val err = try { JSONObject(body).optString("error") } catch (_: Exception) { "" }
+                    Log.e(TAG, "Refresh token failed url=$tokenUrl http=${resp.code} err=$err")
+                    return AuthResult(false, errorMessage = "Gagal memperbarui token Microsoft (HTTP ${resp.code}${if (err.isNotEmpty()) ", $err" else ""}).", httpCode = resp.code)
                 }
                 val json = JSONObject(body)
                 val access = json.optString("access_token")
                 val nextRefresh = json.optString("refresh_token", refreshToken)
                 val expiresIn = json.optLong("expires_in", 3600L)
                 if (access.isEmpty()) return AuthResult(false, errorMessage = "Respons refresh token kosong.")
-                saveMicrosoftTokens(access, nextRefresh, System.currentTimeMillis() + expiresIn * 1000L)
+                saveMicrosoftTokens(
+                    accessToken = access,
+                    refreshToken = nextRefresh,
+                    expiresAtMs = System.currentTimeMillis() + expiresIn * 1000L,
+                    clientId = storedClientId,
+                    authSource = if (isDeviceCode) "device_code" else "microsoft_webview"
+                )
                 AuthResult(true, data = access)
             }
         } catch (e: Exception) {
+            Log.e(TAG, "Refresh token exception: ${e.message}", e)
             AuthResult(false, errorMessage = "Error jaringan saat refresh token: ${e.message}")
         }
     }
@@ -295,6 +466,7 @@ class XCloudAuthClient(private val context: Context) {
     private fun exchangeXblUserToken(msAccessToken: String): AuthResult<Pair<String, String>> {
         val prefixes = if (msAccessToken.startsWith("t=") || msAccessToken.startsWith("d=")) listOf("") else listOf("d=", "t=")
         var lastCode = 0
+        var lastBody = ""
         for (prefix in prefixes) {
             val res = try {
                 val payload = JSONObject().apply {
@@ -310,11 +482,16 @@ class XCloudAuthClient(private val context: Context) {
                     .url(XBL_AUTH_URL)
                     .post(payload.toString().toRequestBody(JSON_MEDIA))
                     .addHeader("Accept", "application/json")
+                    .addHeader("x-xbl-contract-version", "1")
                     .build()
                 http.newCall(req).execute().use { resp ->
                     lastCode = resp.code
                     val text = resp.body?.string().orEmpty()
-                    if (!resp.isSuccessful) return@use null
+                    if (!resp.isSuccessful) {
+                        lastBody = text.take(180)
+                        Log.w(TAG, "XBL user auth rejected prefix=$prefix http=${resp.code}")
+                        return@use null
+                    }
                     val json = JSONObject(text)
                     val token = json.optString("Token")
                     val xui = json.optJSONObject("DisplayClaims")?.optJSONArray("xui")?.optJSONObject(0)
@@ -322,11 +499,16 @@ class XCloudAuthClient(private val context: Context) {
                     if (token.isNotEmpty()) Pair(token, uhs) else null
                 }
             } catch (e: Exception) {
+                Log.e(TAG, "exchangeXblUserToken exception: ${e.message}", e)
                 return AuthResult(false, errorMessage = "Gagal terhubung ke Xbox Live Auth: ${e.message}")
             }
             if (res != null) return AuthResult(true, data = res)
         }
-        return AuthResult(false, errorMessage = "Autentikasi Xbox Live gagal (HTTP $lastCode). Silakan login ulang.")
+        return AuthResult(
+            false,
+            errorMessage = "Autentikasi Xbox Live gagal (HTTP $lastCode). ${if (lastBody.isNotBlank()) "Detail: $lastBody" else "Silakan login ulang."}",
+            httpCode = lastCode
+        )
     }
 
     private fun exchangeXstsGssvToken(userToken: String): AuthResult<String> {
@@ -343,6 +525,7 @@ class XCloudAuthClient(private val context: Context) {
                 .url(XSTS_AUTH_URL)
                 .post(payload.toString().toRequestBody(JSON_MEDIA))
                 .addHeader("Accept", "application/json")
+                .addHeader("x-xbl-contract-version", "1")
                 .build()
 
             http.newCall(req).execute().use { resp ->
@@ -350,7 +533,8 @@ class XCloudAuthClient(private val context: Context) {
                 val json = try { JSONObject(text) } catch (_: Exception) { JSONObject() }
                 if (!resp.isSuccessful) {
                     val xErr = json.optLong("XErr", 0L)
-                    return AuthResult(false, errorMessage = translateXstsError(xErr, resp.code))
+                    Log.e(TAG, "XSTS GSSV rejected http=${resp.code} xErr=$xErr")
+                    return AuthResult(false, errorMessage = translateXstsError(xErr, resp.code), httpCode = resp.code)
                 }
                 val token = json.optString("Token")
                 if (token.isEmpty()) {
@@ -359,41 +543,8 @@ class XCloudAuthClient(private val context: Context) {
                 AuthResult(true, data = token)
             }
         } catch (e: Exception) {
+            Log.e(TAG, "exchangeXstsGssvToken exception: ${e.message}", e)
             AuthResult(false, errorMessage = "Gagal mengambil XSTS Cloud Token: ${e.message}")
-        }
-    }
-
-    private fun resolveRegionBypassIp(): String {
-        return try {
-            val raw = prefs.getString("xncConfig", null)
-                ?: context.getSharedPreferences("xcloud_suite_ext_storage", Context.MODE_PRIVATE).getString("xncConfig", null)
-                ?: return ""
-            val trimmed = raw.trim()
-            val cfg = if (trimmed.startsWith("[")) {
-                val arr = org.json.JSONArray(trimmed)
-                if (arr.length() == 0) return ""
-                when (val first = arr.get(0)) {
-                    is JSONObject -> first
-                    is String -> JSONObject(first)
-                    else -> return ""
-                }
-            } else {
-                JSONObject(trimmed)
-            }
-            if (!cfg.optBoolean("regionBypass", false)) return ""
-            val customIp = cfg.optString("customIp", "").trim()
-            if (customIp.isNotEmpty()) return customIp
-            when (cfg.optString("regionPreset", "sg").lowercase()) {
-                "jp", "japan" -> "13.78.0.10"
-                "us", "usa" -> "13.64.0.10"
-                "kr", "korea" -> "52.141.0.10"
-                "uk", "gb" -> "51.104.0.10"
-                "de", "eu" -> "13.80.0.10"
-                "au" -> "13.70.0.10"
-                else -> "13.76.0.10"
-            }
-        } catch (_: Exception) {
-            ""
         }
     }
 
@@ -401,8 +552,10 @@ class XCloudAuthClient(private val context: Context) {
         xstsToken: String,
         offeringId: String,
         endpoint: String,
-        preferredRegionKey: String
+        preferredRegionKey: String,
+        bypass: DnrRuleInterceptor.BypassConfig
     ): AuthResult<GsSession> {
+        val spoofIp = bypass.effectiveIp
         return try {
             val payload = JSONObject().apply {
                 put("token", xstsToken)
@@ -411,28 +564,50 @@ class XCloudAuthClient(private val context: Context) {
             val reqBuilder = Request.Builder()
                 .url(endpoint)
                 .post(payload.toString().toRequestBody(JSON_MEDIA))
-                .addHeader("Content-Type", "application/json")
-                .addHeader("Accept", "application/json")
-            val spoofIp = resolveRegionBypassIp()
-            if (spoofIp.isNotEmpty()) {
-                reqBuilder.addHeader("X-Forwarded-For", spoofIp)
-            }
+            applyGssvHeaders(reqBuilder, bypass)
             val req = reqBuilder.build()
 
             http.newCall(req).execute().use { resp ->
                 val text = resp.body?.string().orEmpty()
+                val sanitized = text.replace(Regex("\"(gsToken|token)\"\\s*:\\s*\"[^\"]+\""), "\"$1\":\"[REDACTED]\"").take(220)
                 if (!resp.isSuccessful) {
+                    val attempt = AttemptInfo(
+                        offeringId = offeringId,
+                        httpCode = resp.code,
+                        bypassIp = spoofIp,
+                        uaLabel = bypass.uaProfile.label,
+                        detail = sanitized,
+                        ok = false
+                    )
+                    Log.w(TAG, "GSSV login failed: offering=$offeringId http=${resp.code} bypass=${spoofIp.ifEmpty { "OFF" }} ua=${bypass.uaProfile.key} body=$sanitized")
                     val hint = when (resp.code) {
-                        401, 403 -> "Akses ditolak untuk offering '$offeringId' (HTTP ${resp.code}, bypass=${if (spoofIp.isNotEmpty()) spoofIp else "OFF"}). Detail: ${text.take(180)}"
-                        404 -> "Endpoint offering '$offeringId' tidak tersedia."
-                        else -> "Server xCloud menolak login (HTTP ${resp.code})."
+                        401, 403 -> "Akses ditolak untuk offering '$offeringId' (HTTP ${resp.code}, bypass=${spoofIp.ifEmpty { "OFF" }}, UA=${bypass.uaProfile.label}). Detail: $sanitized"
+                        404 -> "Endpoint offering '$offeringId' tidak tersedia (HTTP 404)."
+                        else -> "Server xCloud menolak login (HTTP ${resp.code}). Detail: $sanitized"
                     }
-                    return AuthResult(false, errorMessage = hint)
+                    return AuthResult(
+                        ok = false,
+                        errorMessage = hint,
+                        httpCode = resp.code,
+                        offeringId = offeringId,
+                        bypassIp = spoofIp,
+                        uaLabel = bypass.uaProfile.label,
+                        rawDetail = sanitized,
+                        attempts = listOf(attempt)
+                    )
                 }
+
                 val json = JSONObject(text)
                 val gsToken = json.optString("gsToken")
                 if (gsToken.isEmpty()) {
-                    return AuthResult(false, errorMessage = "Respons login xCloud tidak berisi gsToken.")
+                    return AuthResult(
+                        ok = false,
+                        errorMessage = "Respons login xCloud ($offeringId) tidak berisi gsToken.",
+                        httpCode = resp.code,
+                        offeringId = offeringId,
+                        bypassIp = spoofIp,
+                        uaLabel = bypass.uaProfile.label
+                    )
                 }
                 val durationSec = json.optLong("durationInSeconds", 14400L)
                 val expMs = System.currentTimeMillis() + (durationSec * 1000L)
@@ -456,8 +631,9 @@ class XCloudAuthClient(private val context: Context) {
                         putString(KEY_GS_REGIONS, regionsJsonStr)
                         putLong(KEY_GS_EXP, expMs)
                     }
-                }.apply()
+                }.commit()
 
+                Log.i(TAG, "GSSV login OK: offering=$offeringId base=$bestBase regions=${regions.size} bypass=${spoofIp.ifEmpty { "OFF" }}")
                 AuthResult(
                     ok = true,
                     data = GsSession(
@@ -468,11 +644,25 @@ class XCloudAuthClient(private val context: Context) {
                         expiresAtMs = expMs,
                         gamertag = getGamertag(),
                         xuid = prefs.getString(KEY_XUID, "").orEmpty()
-                    )
+                    ),
+                    httpCode = resp.code,
+                    offeringId = offeringId,
+                    bypassIp = spoofIp,
+                    uaLabel = bypass.uaProfile.label,
+                    attempts = listOf(AttemptInfo(offeringId, resp.code, spoofIp, bypass.uaProfile.label, "OK", true))
                 )
             }
         } catch (e: Exception) {
-            AuthResult(false, errorMessage = "Gagal menghubungi server xCloud GSSV: ${e.message}")
+            Log.e(TAG, "exchangeGsToken exception offering=$offeringId: ${e.message}", e)
+            AuthResult(
+                ok = false,
+                errorMessage = "Gagal menghubungi server xCloud GSSV ($offeringId): ${e.message}",
+                offeringId = offeringId,
+                bypassIp = spoofIp,
+                uaLabel = bypass.uaProfile.label,
+                rawDetail = e.message.orEmpty(),
+                attempts = listOf(AttemptInfo(offeringId, 0, spoofIp, bypass.uaProfile.label, e.message.orEmpty(), false))
+            )
         }
     }
 
@@ -496,7 +686,8 @@ class XCloudAuthClient(private val context: Context) {
                 }
             }
             null
-        } catch (_: Exception) {
+        } catch (e: Exception) {
+            Log.e(TAG, "extractTokenFromXboxCookies error: ${e.message}")
             null
         }
     }
@@ -521,7 +712,8 @@ class XCloudAuthClient(private val context: Context) {
                 }
             }
             list
-        } catch (_: Exception) {
+        } catch (e: Exception) {
+            Log.w(TAG, "parseRegions failed: ${e.message}")
             emptyList()
         }
     }

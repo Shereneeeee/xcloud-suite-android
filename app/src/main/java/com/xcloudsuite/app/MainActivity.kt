@@ -7,6 +7,7 @@ import android.graphics.Color
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.util.Log
 import android.view.View
 import android.view.WindowInsets
 import android.view.WindowInsetsController
@@ -40,17 +41,18 @@ import kotlinx.coroutines.withContext
 import org.json.JSONObject
 
 /**
- * MainActivity v2.0 (Direct xCloud Architecture):
- * - uiWebView menampilkan Auth Gateway (3 login), Jelajahi, Pustaka (artwork resmi Microsoft Store),
- *   Pengaturan (Native Codec, Xbox Controller, Credits @Shereneeeee locked, Akun).
- * - TIDAK ADA lagi tombol bulat/dot mengambang atau pemuatan game lewat WebView xbox.com/play.
- * - Setiap klik "Mainkan" langsung meluncurkan DirectStreamActivity (REST API + Native WebRTC).
- * - oauthWebView hanya dipakai sementara untuk Login Microsoft Interactive OAuth.
+ * MainActivity v2.1 (Direct xCloud Architecture):
+ * - uiWebView menampilkan Auth Gateway (3 login), Jelajahi, Pustaka, Pengaturan (Native Codec, Xbox Controller, Credits @Shereneeeee, Akun).
+ * - Hardening error WebView (onReceivedError / onReceivedHttpError / ConsoleMessage log).
+ * - Setiap klik "Mainkan" meluncurkan DirectStreamActivity (REST API + Native WebRTC + Bypass X-Forwarded-For terpadu).
  */
 class MainActivity : AppCompatActivity(), AndroidExtensionBridge.HostCallback {
 
     companion object {
+        private const val TAG = "xCS-Main"
         private const val UI_URL = "https://appassets.androidplatform.net/assets/ui/index.html"
+        const val EXTRA_OPEN_SETTINGS_TAB = "extra_open_settings_tab"
+        const val EXTRA_OPEN_XNC_SUBTAB = "extra_open_xnc_subtab"
     }
 
     private lateinit var uiWebView: WebView
@@ -68,6 +70,7 @@ class MainActivity : AppCompatActivity(), AndroidExtensionBridge.HostCallback {
     private lateinit var assetLoader: WebViewAssetLoader
 
     private var oauthActive = false
+    private var uiLoaded = false
 
     private val audioPermLauncher = registerForActivityResult(
         ActivityResultContracts.RequestPermission()
@@ -94,6 +97,26 @@ class MainActivity : AppCompatActivity(), AndroidExtensionBridge.HostCallback {
         }
 
         uiWebView.loadUrl(UI_URL)
+        handleIncomingSettingsIntent(intent)
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        handleIncomingSettingsIntent(intent)
+    }
+
+    private fun handleIncomingSettingsIntent(intent: Intent?) {
+        val tab = intent?.getStringExtra(EXTRA_OPEN_SETTINGS_TAB) ?: return
+        val xtab = intent.getStringExtra(EXTRA_OPEN_XNC_SUBTAB).orEmpty()
+        intent.removeExtra(EXTRA_OPEN_SETTINGS_TAB)
+        intent.removeExtra(EXTRA_OPEN_XNC_SUBTAB)
+        val payload = JSONObject().apply {
+            put("tab", tab)
+            if (xtab.isNotEmpty()) put("xtab", xtab)
+        }
+        val delayMs = if (uiLoaded) 50L else 700L
+        uiWebView.postDelayed({ emitUiEvent("onOpenSettingsTab", payload) }, delayMs)
     }
 
     private fun applyImmersiveFullscreen() {
@@ -146,16 +169,22 @@ class MainActivity : AppCompatActivity(), AndroidExtensionBridge.HostCallback {
                     val exp = eventJson.optLong("expiresAt", 0L)
                     val gt = eventJson.optString("gamertag")
                     val xuid = eventJson.optString("xuid")
+                    val clientId = eventJson.optString("clientId", DeviceCodeAuthClient.CLIENT_ID)
+                    val authSource = eventJson.optString("authSource", "device_code")
 
-                    // Simpan token Microsoft ke XCloudAuthClient untuk Direct Streaming
                     if (access.isNotEmpty()) {
-                        xcloudAuthClient.saveMicrosoftTokens(access, refresh, exp, gt, xuid)
-                        // Lakukan pertukaran XBL -> XSTS GSSV -> gsToken secara background
-                        lifecycleScope.launch(Dispatchers.IO) {
-                            xcloudAuthClient.ensureGsSession(isF2P = false)
-                        }
+                        xcloudAuthClient.saveMicrosoftTokens(
+                            accessToken = access,
+                            refreshToken = refresh,
+                            expiresAtMs = exp,
+                            gamertag = gt,
+                            xuid = xuid,
+                            clientId = clientId,
+                            authSource = authSource
+                        )
                     }
 
+                    // Simpan sesi Microsoft terlebih dahulu, lalu coba tukar gsToken dengan region bypass
                     uiBridge.saveSession(
                         method = "device_code",
                         label = "Code Link Microsoft (Device Code)",
@@ -163,8 +192,32 @@ class MainActivity : AppCompatActivity(), AndroidExtensionBridge.HostCallback {
                         gamertag = gt,
                         tokenExpiresAt = exp
                     )
+
+                    lifecycleScope.launch(Dispatchers.IO) {
+                        val gsRes = xcloudAuthClient.ensureGsSession(isF2P = false)
+                        val enriched = JSONObject(eventJson.toString()).apply {
+                            put("accessToken", "") // jangan kirim token mentah kembali ke DOM
+                            put("refreshToken", "")
+                            put("gssvOk", gsRes.ok)
+                            put("gssvOffering", gsRes.offeringId)
+                            put("gssvHttp", gsRes.httpCode)
+                            put("gssvBypassIp", gsRes.bypassIp.ifEmpty { "OFF" })
+                            if (!gsRes.ok) {
+                                put("gssvWarning", gsRes.errorMessage)
+                            }
+                        }
+                        withContext(Dispatchers.Main) {
+                            emitUiEvent("onDeviceCodeEvent", enriched)
+                        }
+                    }
+                    return@runOnUiThread
                 }
-                emitUiEvent("onDeviceCodeEvent", eventJson)
+                // Sanitasi: pastikan token tidak pernah dikirim ke JS UI
+                val safeEvent = JSONObject(eventJson.toString()).apply {
+                    remove("accessToken")
+                    remove("refreshToken")
+                }
+                emitUiEvent("onDeviceCodeEvent", safeEvent)
             }
         }
 
@@ -194,6 +247,39 @@ class MainActivity : AppCompatActivity(), AndroidExtensionBridge.HostCallback {
                     return true
                 }
                 return false
+            }
+
+            override fun onPageFinished(view: WebView?, url: String?) {
+                super.onPageFinished(view, url)
+                uiLoaded = true
+                Log.i(TAG, "UI WebView loaded: $url")
+            }
+
+            override fun onReceivedError(view: WebView?, request: WebResourceRequest?, error: WebResourceError?) {
+                val url = request?.url?.toString().orEmpty()
+                val desc = error?.description?.toString().orEmpty()
+                val code = error?.errorCode ?: 0
+                Log.e(TAG, "UI WebView error ($code) main=${request?.isForMainFrame} url=$url desc=$desc")
+                if (request?.isForMainFrame == true) {
+                    runOnUiThread {
+                        Toast.makeText(this@MainActivity, "Gagal memuat UI ($code): $desc", Toast.LENGTH_LONG).show()
+                    }
+                }
+            }
+
+            override fun onReceivedHttpError(
+                view: WebView?,
+                request: WebResourceRequest?,
+                errorResponse: WebResourceResponse?
+            ) {
+                val url = request?.url?.toString().orEmpty()
+                val code = errorResponse?.statusCode ?: 0
+                // Abaikan error gambar eksternal opsional di console log sebagai warning saja
+                if (url.contains("appassets.androidplatform.net")) {
+                    Log.e(TAG, "UI local asset HTTP $code: $url")
+                } else {
+                    Log.w(TAG, "UI external HTTP $code: $url")
+                }
             }
         }
 
@@ -232,6 +318,7 @@ class MainActivity : AppCompatActivity(), AndroidExtensionBridge.HostCallback {
 
             override fun onReceivedError(view: WebView?, request: WebResourceRequest?, error: WebResourceError?) {
                 if (request?.isForMainFrame == true) {
+                    Log.e(TAG, "OAuth WebView error: ${error?.description}")
                     oauthStatusText.text = "Koneksi OAuth bermasalah: ${error?.description}"
                 }
             }
@@ -240,7 +327,6 @@ class MainActivity : AppCompatActivity(), AndroidExtensionBridge.HostCallback {
 
     private fun captureOAuthAccessTokenFromUrl(url: String) {
         if (!oauthActive) return
-        // Tangkap access_token dari fragment URL OAuth implicit / desktop redirect jika tersedia
         val frag = url.substringAfter("#", "")
         if (frag.contains("access_token=")) {
             val params = frag.split("&").mapNotNull {
@@ -251,7 +337,13 @@ class MainActivity : AppCompatActivity(), AndroidExtensionBridge.HostCallback {
             val expiresIn = params["expires_in"]?.toLongOrNull() ?: 3600L
             if (access.isNotEmpty()) {
                 val exp = System.currentTimeMillis() + expiresIn * 1000L
-                xcloudAuthClient.saveMicrosoftTokens(access, "", exp)
+                xcloudAuthClient.saveMicrosoftTokens(
+                    accessToken = access,
+                    refreshToken = "",
+                    expiresAtMs = exp,
+                    clientId = XCloudAuthClient.LIVE_OAUTH_CLIENT_ID,
+                    authSource = "microsoft_webview"
+                )
                 lifecycleScope.launch(Dispatchers.IO) { xcloudAuthClient.ensureGsSession(isF2P = false) }
                 CookieManager.getInstance().flush()
                 uiBridge.saveSession(
@@ -301,7 +393,7 @@ class MainActivity : AppCompatActivity(), AndroidExtensionBridge.HostCallback {
             oauthWebView.loadUrl("about:blank")
             oauthWebView.visibility = View.GONE
             oauthHeaderBar.visibility = View.GONE
-            uiWebView.setBackgroundColor(Color.parseColor("#060A0E"))
+            uiWebView.setBackgroundColor(Color.parseColor("#070B10"))
             uiWebView.visibility = View.VISIBLE
             uiWebView.requestFocus()
             applyImmersiveFullscreen()
@@ -365,6 +457,17 @@ class MainActivity : AppCompatActivity(), AndroidExtensionBridge.HostCallback {
         }
     }
 
+    override fun onTestGssvBypass(callbackId: String) {
+        lifecycleScope.launch {
+            val report = xcloudAuthClient.testGssvBypass().apply {
+                put("callbackId", callbackId)
+            }
+            withContext(Dispatchers.Main) {
+                emitUiEvent("onGssvBypassTestResult", report)
+            }
+        }
+    }
+
     override fun onStartMicrosoftWebViewLogin() {
         runOnUiThread {
             oauthActive = true
@@ -373,9 +476,8 @@ class MainActivity : AppCompatActivity(), AndroidExtensionBridge.HostCallback {
             uiWebView.visibility = View.GONE
             oauthWebView.visibility = View.VISIBLE
             oauthHeaderBar.visibility = View.VISIBLE
-            // OAuth redirect yang mengembalikan access_token untuk Direct Streaming!
             val oauthUrl = "https://login.live.com/oauth20_authorize.srf" +
-                "?client_id=00000000402b5328" +
+                "?client_id=${XCloudAuthClient.LIVE_OAUTH_CLIENT_ID}" +
                 "&response_type=token" +
                 "&scope=XboxLive.signin%20offline_access" +
                 "&redirect_uri=https%3A%2F%2Flogin.live.com%2Foauth20_desktop.srf"
@@ -390,23 +492,46 @@ class MainActivity : AppCompatActivity(), AndroidExtensionBridge.HostCallback {
     override fun onInjectCookieJs(rawInput: String, callbackId: String) {
         lifecycleScope.launch {
             val result = cookieAuthManager.injectAndVerify(rawInput)
+            var gssvOk = false
+            var gssvNote = ""
+
             if (result.ok) {
+                // Coba tukar token xCloud bila cookie mengandung token langsung
+                val gsRes = withContext(Dispatchers.IO) {
+                    xcloudAuthClient.ensureGsSession(isF2P = false)
+                }
+                gssvOk = gsRes.ok
+                if (!gsRes.ok) {
+                    gssvNote = gsRes.errorMessage
+                }
+
+                // Hanya tandai verified=true jika benar-benar terverifikasi atau GSSV OK
+                val trulyVerified = result.verifiedAccess || gssvOk || result.hasDirectTokenCookie
                 uiBridge.saveSession(
                     method = "cookie_js",
                     label = "Cookie JS Xbox (${result.injectedCount} cookie)",
-                    verified = true
+                    verified = trulyVerified
                 )
-                // Coba tukar token xCloud secara otomatis di background
-                launch(Dispatchers.IO) { xcloudAuthClient.ensureGsSession(isF2P = false) }
             }
+
             withContext(Dispatchers.Main) {
                 emitUiEvent("onCookieInjectResult", JSONObject().apply {
                     put("callbackId", callbackId)
                     put("ok", result.ok)
+                    put("stage", result.stage)
+                    put("parsedCount", result.parsedCount)
                     put("injectedCount", result.injectedCount)
+                    put("expiredSkipped", result.expiredSkipped)
                     put("formatDetected", result.formatDetected)
+                    put("domainsApplied", org.json.JSONArray(result.domainsApplied))
+                    put("matchedAuthNames", org.json.JSONArray(result.matchedAuthNames))
                     put("verifiedAccess", result.verifiedAccess)
+                    put("httpStatus", result.httpStatus)
+                    put("hasDirectTokenCookie", result.hasDirectTokenCookie)
+                    put("gssvOk", gssvOk)
+                    put("gssvNote", gssvNote)
                     put("message", result.message)
+                    put("diagnosticLog", result.diagnosticLog)
                 })
             }
         }
@@ -425,6 +550,13 @@ class MainActivity : AppCompatActivity(), AndroidExtensionBridge.HostCallback {
 
     override fun onShowToast(message: String) {
         runOnUiThread { Toast.makeText(this, message, Toast.LENGTH_SHORT).show() }
+    }
+
+    override fun onSetKeepScreenOn(keepOn: Boolean) {
+        runOnUiThread {
+            if (keepOn) window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+            else window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        }
     }
 
     private fun setupBackHandler() {

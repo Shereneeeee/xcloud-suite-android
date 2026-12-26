@@ -6,6 +6,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.SharedPreferences
 import android.net.Uri
+import android.util.Log
 import android.webkit.JavascriptInterface
 import org.json.JSONArray
 import org.json.JSONObject
@@ -15,6 +16,7 @@ import org.json.JSONObject
  * - chrome.storage.local (persisten di SharedPreferences)
  * - Direct xCloud Streaming launch (DirectStreamActivity)
  * - Live catalog refresh (DisplayCatalog + /v2/titles)
+ * - Diagnostik live Region Bypass & GSSV
  * - 3 metode login (Interactive WebView OAuth, Device Code Flow, Cookie JS Xbox)
  */
 class AndroidExtensionBridge(
@@ -30,15 +32,19 @@ class AndroidExtensionBridge(
         fun onRouteMessage(fromTag: String, targetTag: String, messageJson: String, requestId: String)
         fun onLaunchDirectGame(titleId: String, title: String, heroUrl: String, isF2P: Boolean)
         fun onRequestLiveCatalog(callbackId: String)
+        fun onTestGssvBypass(callbackId: String)
         fun onStartMicrosoftWebViewLogin()
         fun onStartDeviceCodeLogin()
         fun onCancelDeviceCodeLogin()
         fun onInjectCookieJs(rawInput: String, callbackId: String)
         fun onLogoutSession()
         fun onShowToast(message: String)
+        fun onSetKeepScreenOn(keepOn: Boolean)
     }
 
     companion object {
+        private const val TAG = "xCS-Bridge"
+
         const val PREFS_STORAGE = "xcloud_suite_ext_storage"
         const val PREFS_SESSION = "xcloud_suite_auth_session"
 
@@ -48,6 +54,56 @@ class AndroidExtensionBridge(
         private const val KEY_AUTH_LABEL = "auth_label"
         private const val KEY_AUTH_GAMERTAG = "auth_gamertag"
         private const val KEY_AUTH_TOKEN_EXP = "auth_token_expires_at"
+
+        /**
+         * Helper tunggal untuk membuka wrapper JSONArray(1), nested stringified JSON, atau raw JSONObject
+         * yang disimpan oleh `storageSet`. Jangan memecah kontrak JSONArray untuk chrome-polyfill.js!
+         */
+        fun unwrapJsonObject(raw: String?): JSONObject? {
+            if (raw.isNullOrBlank() || raw == "null" || raw == "undefined") return null
+            var cur: Any? = raw.trim()
+            repeat(4) {
+                when (cur) {
+                    is JSONObject -> return cur as JSONObject
+                    is JSONArray -> {
+                        val arr = cur as JSONArray
+                        if (arr.length() == 0) return null
+                        cur = arr.opt(0)
+                    }
+                    is String -> {
+                        val s = (cur as String).trim()
+                        if (s.isEmpty() || s == "null" || s == "undefined") return null
+                        cur = try {
+                            when {
+                                s.startsWith("{") -> JSONObject(s)
+                                s.startsWith("[") -> JSONArray(s)
+                                s.startsWith("\"") && s.endsWith("\"") -> JSONArray("[$s]").opt(0)
+                                else -> return null
+                            }
+                        } catch (e: Exception) {
+                            Log.w(TAG, "Failed to unwrap JSON value: ${e.message}")
+                            return null
+                        }
+                    }
+                    else -> return null
+                }
+            }
+            return cur as? JSONObject
+        }
+
+        /**
+         * Membaca konfigurasi JSONObject dari SharedPreferences `xcloud_suite_ext_storage` secara aman.
+         */
+        fun readConfigObject(context: Context, key: String): JSONObject? {
+            return try {
+                val prefs = context.getSharedPreferences(PREFS_STORAGE, Context.MODE_PRIVATE)
+                val raw = prefs.getString(key, null) ?: return null
+                unwrapJsonObject(raw)
+            } catch (e: Exception) {
+                Log.e(TAG, "readConfigObject($key) failed: ${e.message}")
+                null
+            }
+        }
     }
 
     private val storagePrefs: SharedPreferences =
@@ -102,7 +158,8 @@ class AndroidExtensionBridge(
                     }
                 }
             }
-        } catch (_: Exception) {
+        } catch (e: Exception) {
+            Log.w(TAG, "storageGet fallback for '$trimmed': ${e.message}")
             if (all.containsKey(trimmed)) {
                 putStoredValue(result, trimmed, all[trimmed] as? String)
             }
@@ -140,11 +197,13 @@ class AndroidExtensionBridge(
                     latestXnc = newVal.toString()
                 }
             }
-            editor.apply()
+            // commit() agar Kotlin reader (XCloudAuthClient / DirectStreamActivity) langsung membaca nilai terbaru tanpa race
+            editor.commit()
             if (dnrChanged && latestXnc != null) hostCallback.onDnrConfigUpdated(latestXnc)
             hostCallback.onStorageChanged(changes.toString())
             true
-        } catch (_: Exception) {
+        } catch (e: Exception) {
+            Log.e(TAG, "storageSet failed: ${e.message}")
             false
         }
     }
@@ -175,7 +234,10 @@ class AndroidExtensionBridge(
             editor.apply()
             if (changes.length() > 0) hostCallback.onStorageChanged(changes.toString())
             true
-        } catch (_: Exception) { false }
+        } catch (e: Exception) {
+            Log.e(TAG, "storageRemove failed: ${e.message}")
+            false
+        }
     }
 
     @JavascriptInterface
@@ -183,7 +245,10 @@ class AndroidExtensionBridge(
         return try {
             storagePrefs.edit().clear().apply()
             true
-        } catch (_: Exception) { false }
+        } catch (e: Exception) {
+            Log.e(TAG, "storageClear failed: ${e.message}")
+            false
+        }
     }
 
     private fun putStoredValue(target: JSONObject, key: String, rawWrapped: String?) {
@@ -197,14 +262,10 @@ class AndroidExtensionBridge(
     }
 
     fun getRawXncConfigJson(): String {
-        val raw = storagePrefs.getString("xncConfig", null) ?: return "{}"
-        return try {
-            val v = JSONArray(raw).opt(0)
-            if (v is JSONObject) v.toString() else v?.toString() ?: "{}"
-        } catch (_: Exception) { raw }
+        return readConfigObject(context, "xncConfig")?.toString() ?: "{}"
     }
 
-    // ==================== DNR & Direct Stream ====================
+    // ==================== DNR, Diagnostics & Direct Stream ====================
 
     @JavascriptInterface
     fun syncDnrRules(configJson: String?): String {
@@ -215,6 +276,14 @@ class AndroidExtensionBridge(
 
     @JavascriptInterface
     fun getDnrStatus(): String = dnrInterceptor.getStatusJson().toString()
+
+    @JavascriptInterface
+    fun getActiveBypassStatus(): String = dnrInterceptor.getStatusJson().toString()
+
+    @JavascriptInterface
+    fun testGssvBypass(callbackId: String) {
+        hostCallback.onTestGssvBypass(callbackId)
+    }
 
     @JavascriptInterface
     fun sendCrossMessage(targetTag: String, messageJson: String, requestId: String) {
@@ -231,7 +300,7 @@ class AndroidExtensionBridge(
         val clean = titleIdOrUrl.trim()
         val isF2P = clean.contains("fortnite", true)
         val tid = if (clean.startsWith("http")) {
-            clean.substringAfterLast("/").ifEmpty { "FORZAHORIZON5" }
+            clean.substringAfterLast("/").ifEmpty { "9NNX1VVR3KNQ" }
         } else clean
         hostCallback.onLaunchDirectGame(tid, title, "", isF2P)
     }
@@ -241,19 +310,28 @@ class AndroidExtensionBridge(
         hostCallback.onRequestLiveCatalog(callbackId)
     }
 
+    @JavascriptInterface
+    fun setKeepScreenOn(keepOn: Boolean) {
+        hostCallback.onSetKeepScreenOn(keepOn)
+    }
+
     // ==================== Auth & Session ====================
 
     @JavascriptInterface
     fun getSessionInfo(): String {
         val method = sessionPrefs.getString(KEY_AUTH_METHOD, "") ?: ""
         val verified = sessionPrefs.getBoolean(KEY_AUTH_VERIFIED, false)
-        val hasCookies = try { CookieAuthManager().hasAuthenticatedCookies() } catch (_: Exception) { false }
+        val hasCookies = try { CookieAuthManager().hasAuthenticatedCookies() } catch (e: Exception) {
+            Log.w(TAG, "hasAuthenticatedCookies check failed: ${e.message}")
+            false
+        }
         val tokenExp = sessionPrefs.getLong(KEY_AUTH_TOKEN_EXP, 0L)
         val tokenValid = tokenExp > System.currentTimeMillis()
         val isActive = method.isNotEmpty() && (verified || hasCookies || tokenValid)
 
         return JSONObject().apply {
             put("loggedIn", isActive)
+            put("verified", verified)
             put("method", method)
             put("label", sessionPrefs.getString(KEY_AUTH_LABEL, "") ?: "")
             put("gamertag", sessionPrefs.getString(KEY_AUTH_GAMERTAG, "") ?: "")
@@ -272,11 +350,11 @@ class AndroidExtensionBridge(
             .putString(KEY_AUTH_GAMERTAG, gamertag)
             .putLong(KEY_AUTH_TOKEN_EXP, tokenExpiresAt)
             .putLong(KEY_AUTH_UPDATED_AT, System.currentTimeMillis())
-            .apply()
+            .commit()
     }
 
     fun clearSession() {
-        sessionPrefs.edit().clear().apply()
+        sessionPrefs.edit().clear().commit()
     }
 
     @JavascriptInterface
@@ -302,7 +380,10 @@ class AndroidExtensionBridge(
             val cb = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
             cb.setPrimaryClip(ClipData.newPlainText(label.ifEmpty { "xCloud Suite" }, text))
             true
-        } catch (_: Exception) { false }
+        } catch (e: Exception) {
+            Log.w(TAG, "copyToClipboard failed: ${e.message}")
+            false
+        }
     }
 
     @JavascriptInterface
@@ -311,18 +392,28 @@ class AndroidExtensionBridge(
             val cb = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
             val clip = cb.primaryClip
             if (clip != null && clip.itemCount > 0) clip.getItemAt(0).coerceToText(context)?.toString() ?: "" else ""
-        } catch (_: Exception) { "" }
+        } catch (e: Exception) {
+            Log.w(TAG, "readFromClipboard failed: ${e.message}")
+            ""
+        }
     }
 
     @JavascriptInterface
     fun openExternalUrl(url: String) {
         try {
-            val uri = Uri.parse(url)
+            val uri = Uri.parse(url.trim())
             if (uri.scheme == "https" || uri.scheme == "http" || uri.scheme == "mailto") {
-                context.startActivity(Intent(Intent.ACTION_VIEW, uri).apply { addFlags(Intent.FLAG_ACTIVITY_NEW_TASK) })
+                val intent = Intent(Intent.ACTION_VIEW, uri).apply {
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    addCategory(Intent.CATEGORY_BROWSABLE)
+                }
+                context.startActivity(intent)
+            } else {
+                hostCallback.onShowToast("Skema tautan tidak didukung: ${uri.scheme}")
             }
-        } catch (_: Exception) {
-            hostCallback.onShowToast("Tidak dapat membuka tautan eksternal.")
+        } catch (e: Exception) {
+            Log.e(TAG, "openExternalUrl failed for $url: ${e.message}")
+            hostCallback.onShowToast("Tidak dapat membuka browser eksternal.")
         }
     }
 

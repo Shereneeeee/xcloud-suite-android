@@ -149,11 +149,20 @@
       }
     });
 
+    const closeErrBtn = $('btnCloseJsError');
+    if (closeErrBtn) {
+      closeErrBtn.addEventListener('click', () => $('jsErrorBanner').classList.add('hidden'));
+    }
+
     // 2) Device Code Flow
     $('btnStartDc').addEventListener('click', () => {
+      lastDcDiagLog = '';
       $('dcCodeValue').textContent = '.... ....';
       $('btnCopyDcCode').disabled = true;
       $('btnCancelDc').classList.remove('hidden');
+      $('btnCopyDcLog').classList.add('hidden');
+      $('dcStageBadge').textContent = 'REQ';
+      $('dcStageBadge').className = 'xnc-badge warn';
       setAuthStatus('dcStatusBox', 'Meminta kode verifikasi dari Microsoft...', 'warn');
       if (bridge && typeof bridge.startDeviceCodeLogin === 'function') {
         bridge.startDeviceCodeLogin();
@@ -167,6 +176,8 @@
       $('btnCancelDc').classList.add('hidden');
       $('dcCodeValue').textContent = '---- ----';
       $('btnCopyDcCode').disabled = true;
+      $('dcStageBadge').textContent = 'CANCEL';
+      $('dcStageBadge').className = 'xnc-badge';
       setAuthStatus('dcStatusBox', 'Polling dibatalkan.', '');
       if (bridge && typeof bridge.cancelDeviceCodeLogin === 'function') {
         bridge.cancelDeviceCodeLogin();
@@ -175,11 +186,11 @@
 
     $('btnCopyDcCode').addEventListener('click', () => {
       if (!lastDcCode) return;
-      if (bridge && bridge.copyToClipboard(lastDcCode, 'Microsoft Device Code')) {
-        showToast('Kode verifikasi disalin: ' + lastDcCode);
-      } else if (navigator.clipboard) {
-        navigator.clipboard.writeText(lastDcCode).then(() => showToast('Kode disalin!'));
-      }
+      copyText(lastDcCode, 'Microsoft Device Code', 'Kode verifikasi disalin: ' + lastDcCode);
+    });
+
+    $('btnCopyDcLog').addEventListener('click', () => {
+      copyText(lastDcDiagLog, 'Device Code Log', 'Log Device Code disalin');
     });
 
     $('btnOpenDcLink').addEventListener('click', () => {
@@ -194,26 +205,51 @@
         if (txt) {
           $('cookieJsInput').value = txt;
           setAuthStatus('cookieStatusBox', 'Clipboard ditempel. Tekan "Validasi & Masuk".', 'ok');
-        } else {
-          setAuthStatus('cookieStatusBox', 'Clipboard kosong.', 'warn');
+          return;
         }
-      } else if (navigator.clipboard) {
-        navigator.clipboard.readText().then((t) => { $('cookieJsInput').value = t; }).catch(() => {});
+      }
+      if (navigator.clipboard && navigator.clipboard.readText) {
+        navigator.clipboard.readText().then((t) => {
+          if (t) {
+            $('cookieJsInput').value = t;
+            setAuthStatus('cookieStatusBox', 'Clipboard ditempel. Tekan "Validasi & Masuk".', 'ok');
+          } else {
+            setAuthStatus('cookieStatusBox', 'Clipboard kosong.', 'warn');
+          }
+        }).catch(() => {
+          setAuthStatus('cookieStatusBox', 'Gagal membaca clipboard otomatis. Tempel manual ke kotak teks.', 'warn');
+        });
+      } else {
+        setAuthStatus('cookieStatusBox', 'Clipboard kosong atau tidak didukung.', 'warn');
       }
     });
 
     $('btnClearCookie').addEventListener('click', () => {
+      lastCookieDiagLog = '';
       $('cookieJsInput').value = '';
+      $('btnCopyCookieLog').classList.add('hidden');
+      $('cookieStageBadge').textContent = 'IDLE';
+      $('cookieStageBadge').className = 'xnc-badge';
       setAuthStatus('cookieStatusBox', 'Input dibersihkan. Menunggu cookie Xbox / Microsoft / Live.', '');
+    });
+
+    $('btnCopyCookieLog').addEventListener('click', () => {
+      copyText(lastCookieDiagLog, 'Cookie Auth Log', 'Log Cookie JS disalin');
     });
 
     $('btnInjectCookie').addEventListener('click', () => {
       const raw = $('cookieJsInput').value;
       if (!raw || !raw.trim()) {
         setAuthStatus('cookieStatusBox', 'Input cookie tidak boleh kosong.', 'err');
+        $('cookieStageBadge').textContent = 'EMPTY';
+        $('cookieStageBadge').className = 'xnc-badge err';
         return;
       }
-      setAuthStatus('cookieStatusBox', 'Memvalidasi format & menginjeksi ke CookieManager...', 'warn');
+      lastCookieDiagLog = '';
+      $('btnCopyCookieLog').classList.add('hidden');
+      $('cookieStageBadge').textContent = 'CHECK';
+      $('cookieStageBadge').className = 'xnc-badge warn';
+      setAuthStatus('cookieStatusBox', 'Memvalidasi format & menyimpan ke CookieManager...', 'warn');
       if (bridge && typeof bridge.injectCookieJs === 'function') {
         const cbId = 'ck_' + (cookieCbSeq++);
         bridge.injectCookieJs(raw, cbId);
@@ -259,6 +295,8 @@
 
   function filteredCatalog() {
     if (activeFilter === 'Semua') return catalog;
+    if (activeFilter === 'F2P') return catalog.filter((g) => !!g.isF2P || String(g.id || '').toLowerCase() === 'fortnite');
+    if (activeFilter === 'Game Pass') return catalog.filter((g) => !g.isF2P && String(g.id || '').toLowerCase() !== 'fortnite');
     if (activeFilter === 'Favorit') return catalog.filter((g) => g.favorite);
     return catalog.filter((g) => g.genre === activeFilter);
   }
@@ -267,7 +305,7 @@
     if (!game) return;
     $('heroPublisher').textContent = game.publisher || 'XBOX CLOUD GAMING';
     $('heroTitle').textContent = game.title;
-    $('heroBadge').textContent = game.badge || 'CLOUD';
+    $('heroBadge').textContent = game.badge || (game.isF2P ? 'GRATIS · F2P' : 'CLOUD');
     $('heroGenre').textContent = game.genre || 'Game';
     $('heroRating').textContent = game.rating || '1080p';
     $('heroDesc').textContent = game.description || '';
@@ -307,10 +345,12 @@
 
     card.appendChild(document.createElement('div')).className = 'p-grad';
 
-    if (game.badge) {
+    const isF2p = !!game.isF2P || String(game.id || '').toLowerCase() === 'fortnite';
+    const badgeText = isF2p ? 'F2P' : (game.badge || '');
+    if (badgeText) {
       const b = document.createElement('span');
-      b.className = 'p-badge';
-      b.textContent = game.badge;
+      b.className = 'p-badge' + (isF2p ? ' f2p' : '');
+      b.textContent = badgeText;
       card.appendChild(b);
     }
 
@@ -321,7 +361,7 @@
     t.textContent = game.title;
     const g = document.createElement('div');
     g.className = 'p-genre';
-    g.textContent = game.genre;
+    g.textContent = isF2p ? `${game.genre} · xgpuwebf2p` : game.genre;
     info.appendChild(t);
     info.appendChild(g);
     card.appendChild(info);
@@ -357,7 +397,7 @@
     const cards = $('posterTrack').querySelectorAll('.poster-card');
     cards.forEach((c, i) => {
       c.classList.toggle('active', i === activeGameIdx);
-      if (i === activeGameIdx) {
+      if (i === activeGameIdx && typeof c.scrollIntoView === 'function') {
         c.scrollIntoView({ behavior: 'smooth', inline: 'center', block: 'nearest' });
       }
     });
@@ -365,7 +405,7 @@
   }
 
   function renderLibrary() {
-    const genres = ['Semua', 'Favorit', ...Array.from(new Set(catalog.map((g) => g.genre)))];
+    const genres = ['Semua', 'F2P', 'Game Pass', 'Favorit', ...Array.from(new Set(catalog.map((g) => g.genre)))];
     const bar = $('libraryFilterBar');
     bar.textContent = '';
     genres.forEach((gn) => {
@@ -675,26 +715,67 @@
     if (toastMsg) showToast(toastMsg);
   }
 
+  function switchXncSubTab(key) {
+    document.querySelectorAll('#xncSubBar .pill').forEach((b) => b.classList.toggle('active', b.dataset.xtab === key));
+    document.querySelectorAll('.xnc-panel').forEach((p) => p.classList.toggle('active', p.id === `xtab-${key}`));
+  }
+
   function renderRuleStatus(status) {
     const badge = $('dnr-badge');
     const detail = $('dnr-detail');
+    const chip = $('topBypassChip');
+    const nativeBadge = $('nativeBypassBadge');
+
     if (!status || !status.ok) {
       badge.textContent = 'DNR: ERR';
       badge.className = 'xnc-badge err';
       detail.className = 'hint err';
       detail.textContent = 'Gagal: ' + (status && status.error ? status.error : 'unknown');
+      if (chip) { chip.textContent = 'Bypass ERR'; chip.className = 'bypass-chip off'; }
+      if (nativeBadge) { nativeBadge.textContent = 'ERROR'; nativeBadge.className = 'xnc-badge err'; }
       return;
     }
+
     const count = typeof status.registeredCount === 'number' ? status.registeredCount : (status.activeRules || 0);
+    const regionOn = !!(status.regionActive && (status.regionIp || status.spoofIp));
+    const regionIp = status.regionIp || status.spoofIp || '';
+    const preset = String(status.regionPreset || xncConfig.regionPreset || 'sg').toUpperCase();
+    const uaLabel = status.uaActive ? status.uaLabel : 'Off';
+
     badge.textContent = 'DNR: ' + count;
     badge.className = 'xnc-badge ok';
     detail.className = 'hint';
-    const summary = `UA: ${status.uaActive ? status.uaLabel : 'Off'} • Region: ${status.regionActive ? status.regionIp : 'Off'}`;
+    const summary = `UA: ${uaLabel} • Region: ${regionOn ? `${preset} (${regionIp})` : 'Off'}`;
     detail.textContent = summary;
     $('acctDnrSummary').textContent = `${count} aturan aktif (${summary})`;
+
+    if (chip) {
+      if (regionOn) {
+        chip.textContent = `${preset} · ${regionIp}`;
+        chip.className = 'bypass-chip on';
+      } else {
+        chip.textContent = 'Bypass OFF';
+        chip.className = 'bypass-chip off';
+      }
+    }
+    if (nativeBadge) {
+      nativeBadge.textContent = regionOn ? 'AKTIF' : 'OFF';
+      nativeBadge.className = 'xnc-badge ' + (regionOn ? 'ok' : 'warn');
+    }
+    if ($('diagBypassActive')) $('diagBypassActive').textContent = regionOn ? `Aktif (${preset})` : 'Nonaktif';
+    if ($('diagBypassIp')) $('diagBypassIp').textContent = regionOn ? regionIp : 'OFF';
+    if ($('diagBypassUa')) $('diagBypassUa').textContent = uaLabel;
+    if ($('diagBypassRules')) $('diagBypassRules').textContent = String(count);
   }
 
   function refreshRuleStatus() {
+    if (bridge && typeof bridge.getActiveBypassStatus === 'function') {
+      const live = safeParse(bridge.getActiveBypassStatus(), null);
+      if (live) {
+        renderRuleStatus(live);
+        return;
+      }
+    }
     chrome.runtime.sendMessage({ type: 'GET_RULE_STATUS' }, (res) => {
       if (res) renderRuleStatus(res);
     });
@@ -721,6 +802,15 @@
   }
 
   function bindXncControls() {
+    if ($('topBypassChip')) {
+      $('topBypassChip').addEventListener('click', () => {
+        showAppShell('settings');
+        switchSettingsTab('codec');
+        switchXncSubTab('network');
+        refreshRuleStatus();
+      });
+    }
+
     const boolIds = [
       'enabled', 'adaptiveBitrate', 'lock1080p', 'scalerEnabled', 'preferWebGL2',
       'singlePassMode', 'anti1FpsWatchdog', 'showHud', 'compactHud', 'zenMode',
@@ -730,7 +820,7 @@
     boolIds.forEach((id) => {
       $(id).addEventListener('change', () => {
         saveXncPatch({ [id]: $(id).checked }).then(() => {
-          if (id === 'enabled' || id === 'regionBypass') setTimeout(refreshRuleStatus, 100);
+          if (id === 'enabled' || id === 'regionBypass') setTimeout(refreshRuleStatus, 60);
         });
       });
     });
@@ -740,7 +830,7 @@
         const patch = { [id]: $(id).value };
         if (id === 'scalerMode') patch.scalerEnabled = $(id).value !== 'off';
         saveXncPatch(patch).then(() => {
-          if (id === 'uaSpoof' || id === 'experimentalSpoof' || id === 'regionPreset') setTimeout(refreshRuleStatus, 100);
+          if (id === 'uaSpoof' || id === 'experimentalSpoof' || id === 'regionPreset') setTimeout(refreshRuleStatus, 60);
         });
       });
     });
@@ -775,9 +865,30 @@
       await saveXncPatch({ customRegionIp: ip });
       chrome.runtime.sendMessage({ type: 'SYNC_RULES', config: xncConfig }, (st) => {
         renderRuleStatus(st);
-        showToast('Aturan DNR diterapkan');
+        refreshRuleStatus();
+        showToast('Aturan DNR & bypass diterapkan');
       });
     });
+
+    if ($('btnTestGssv')) {
+      $('btnTestGssv').addEventListener('click', async () => {
+        const ip = $('customRegionIp').value.trim();
+        if (!isValidIPv4(ip)) {
+          setAuthStatus('gssvTestResultBox', 'IPv4 kustom tidak valid.', 'err');
+          return;
+        }
+        await saveXncPatch({ customRegionIp: ip });
+        refreshRuleStatus();
+        const box = $('gssvTestResultBox');
+        box.textContent = 'Menguji endpoint GSSV (xgpuweb & xgpuwebf2p)...';
+        box.className = 'auth-status-box compact warn';
+        if (bridge && typeof bridge.testGssvBypass === 'function') {
+          bridge.testGssvBypass('gssv_' + Date.now());
+        } else {
+          box.textContent = 'Tes GSSV live hanya tersedia di APK Android.';
+        }
+      });
+    }
 
     $('btn-drawer').addEventListener('click', () => {
       chrome.tabs.sendMessage(1, { type: 'TOGGLE_DRAWER' }, (res) => {
@@ -1161,40 +1272,87 @@
     },
     onDeviceCodeEvent(ev) {
       if (!ev) return;
+      const badge = $('dcStageBadge');
+      const logBtn = $('btnCopyDcLog');
+      if (ev.diagnosticLog) {
+        lastDcDiagLog = ev.diagnosticLog;
+        if (logBtn) logBtn.classList.remove('hidden');
+      }
       if (ev.event === 'requesting') {
+        if (badge) { badge.textContent = ev.stage || 'REQ'; badge.className = 'xnc-badge warn'; }
         setAuthStatus('dcStatusBox', ev.message || 'Meminta kode...', 'warn');
       } else if (ev.event === 'code_ready') {
         lastDcCode = ev.userCode || '';
         lastDcUri = ev.verificationUri || 'https://www.microsoft.com/link';
         $('dcCodeValue').textContent = lastDcCode;
         $('btnCopyDcCode').disabled = !lastDcCode;
+        if (badge) { badge.textContent = 'POLLING'; badge.className = 'xnc-badge warn'; }
         startDeviceCodeCountdown(ev.expiresAt || (Date.now() + 900000));
         setAuthStatus('dcStatusBox', ev.message || 'Masukkan kode di microsoft.com/link', 'warn');
       } else if (ev.event === 'polling') {
+        if (badge) { badge.textContent = 'POLLING'; badge.className = 'xnc-badge warn'; }
         setAuthStatus('dcStatusBox', ev.message || 'Menunggu persetujuan...', 'warn');
       } else if (ev.event === 'verifying') {
-        setAuthStatus('dcStatusBox', ev.message || 'Memverifikasi Xbox Live...', 'ok');
+        if (badge) { badge.textContent = ev.stage || 'XBL'; badge.className = 'xnc-badge warn'; }
+        setAuthStatus('dcStatusBox', ev.message || 'Memverifikasi Xbox Live...', 'warn');
       } else if (ev.event === 'success') {
         stopDeviceCodeCountdown();
         $('btnCancelDc').classList.add('hidden');
-        setAuthStatus('dcStatusBox', ev.message || 'Berhasil login!', 'ok');
-        showToast(ev.message || 'Login Device Code berhasil!');
-        setTimeout(() => showAppShell('explore'), 700);
+        if (ev.gssvOk === false) {
+          if (badge) { badge.textContent = 'GSSV ' + (ev.gssvHttp || 'ERR'); badge.className = 'xnc-badge warn'; }
+          const extra = ev.gssvWarning ? ` (${ev.gssvWarning})` : '';
+          lastDcDiagLog = `${ev.diagnosticLog || ''}\ngssvOk=false http=${ev.gssvHttp || 0} bypass=${ev.gssvBypassIp || 'OFF'} ${ev.gssvWarning || ''}`.trim();
+          if (logBtn) logBtn.classList.remove('hidden');
+          setAuthStatus('dcStatusBox', (ev.message || 'Login Microsoft berhasil.') + extra, 'warn');
+          showToast('Login Microsoft berhasil — cek bypass di Pengaturan');
+          setTimeout(() => showAppShell('explore'), 1200);
+        } else {
+          if (badge) { badge.textContent = 'OK'; badge.className = 'xnc-badge ok'; }
+          setAuthStatus('dcStatusBox', ev.message || 'Berhasil login!', 'ok');
+          showToast(ev.message || 'Login Device Code berhasil!');
+          setTimeout(() => showAppShell('explore'), 700);
+        }
       } else if (ev.event === 'expired' || ev.event === 'error') {
         stopDeviceCodeCountdown();
         $('btnCancelDc').classList.add('hidden');
+        if (badge) { badge.textContent = ev.stage ? `${ev.stage} ERR` : 'ERROR'; badge.className = 'xnc-badge err'; }
         setAuthStatus('dcStatusBox', ev.message || 'Terjadi kesalahan.', 'err');
       }
     },
     onCookieInjectResult(res) {
       if (!res) return;
+      const badge = $('cookieStageBadge');
+      const logBtn = $('btnCopyCookieLog');
+      if (res.diagnosticLog) {
+        lastCookieDiagLog = res.diagnosticLog;
+        if (logBtn) logBtn.classList.remove('hidden');
+      }
       if (res.ok) {
-        setAuthStatus('cookieStatusBox', res.message || 'Cookie berhasil diinjeksi!', 'ok');
-        showToast('Cookie Xbox terverifikasi!');
-        setTimeout(() => showAppShell('explore'), 650);
+        const strong = !!(res.verifiedAccess || res.gssvOk || res.hasDirectTokenCookie);
+        if (badge) {
+          badge.textContent = res.gssvOk ? 'GSSV OK' : (res.verifiedAccess ? 'VERIFIED' : 'STORED');
+          badge.className = 'xnc-badge ' + (strong ? 'ok' : 'warn');
+        }
+        setAuthStatus('cookieStatusBox', res.message || 'Cookie berhasil disimpan!', strong ? 'ok' : 'warn');
+        showToast(strong ? 'Cookie Xbox terverifikasi!' : 'Cookie disimpan (periksa status token)');
+        setTimeout(() => showAppShell('explore'), 900);
       } else {
+        if (badge) { badge.textContent = res.stage || 'ERROR'; badge.className = 'xnc-badge err'; }
         setAuthStatus('cookieStatusBox', res.message || 'Format cookie tidak valid.', 'err');
       }
+    },
+    onGssvBypassTestResult(res) {
+      const box = $('gssvTestResultBox');
+      if (!box || !res) return;
+      const lines = [res.summary || 'Selesai.'];
+      if (Array.isArray(res.attempts) && res.attempts.length > 0) {
+        res.attempts.forEach((a) => {
+          lines.push(`• ${a.offeringId}: HTTP ${a.httpCode} (bypass=${a.bypassIp}) ${a.ok ? 'OK' : a.detail}`);
+        });
+      }
+      box.textContent = lines.join('\n');
+      box.className = 'auth-status-box compact ' + (res.ok ? 'ok' : 'err');
+      refreshRuleStatus();
     },
     onLoggedOut(payload) {
       showAuthScreen();
@@ -1221,6 +1379,8 @@
     onOpenSettingsTab(payload) {
       showAppShell('settings');
       if (payload && payload.tab) switchSettingsTab(payload.tab);
+      if (payload && payload.xtab) switchXncSubTab(payload.xtab);
+      refreshRuleStatus();
     },
     onDnrStatusUpdated(status) {
       renderRuleStatus(status);
@@ -1237,41 +1397,66 @@
 
   // ==================== BOOTSTRAP ====================
   document.addEventListener('DOMContentLoaded', async () => {
-    bindAuthEvents();
-    bindSearchAndNav();
-    bindSettingsTabs();
-    bindXncControls();
-    bindCtrlControls();
-    bindQuickMenu();
+    try {
+      bindAuthEvents();
+      bindSearchAndNav();
+      bindSettingsTabs();
+      bindXncControls();
+      bindCtrlControls();
+      bindQuickMenu();
+      renderCarousel();
+      renderLibrary();
+    } catch (e) {
+      showJsErrorBanner('Init UI gagal: ' + (e && e.message ? e.message : String(e)));
+    }
 
-    renderCarousel();
-    renderLibrary();
+    // Pastikan authScreen atau appShell segera tampil sebelum async optional selesai
+    try {
+      const session = refreshAccountPanel();
+      if (session.loggedIn) showAppShell('explore');
+      else showAuthScreen();
+    } catch (e) {
+      showAuthScreen();
+      showJsErrorBanner('Session check error: ' + (e && e.message ? e.message : String(e)));
+    }
+
     if (bridge && typeof bridge.requestLiveCatalog === 'function') {
-      bridge.requestLiveCatalog('boot_' + Date.now());
+      try { bridge.requestLiveCatalog('boot_' + Date.now()); } catch (_) {}
     }
 
-    if (window.XCSCredits && typeof window.XCSCredits.init === 'function') {
-      await window.XCSCredits.init();
+    try {
+      if (window.XCSCredits && typeof window.XCSCredits.init === 'function') {
+        await window.XCSCredits.init();
+      }
+    } catch (e) {
+      console.warn('[xCS] credits init skipped:', e);
     }
 
-    // Muat xncConfig
-    const data = await chrome.storage.local.get(XNC_STORAGE_KEY);
-    xncConfig = mergeXnc(data && data[XNC_STORAGE_KEY]);
-    populateXnc(xncConfig);
-    refreshRuleStatus();
+    try {
+      const data = await chrome.storage.local.get(XNC_STORAGE_KEY);
+      xncConfig = mergeXnc(data && data[XNC_STORAGE_KEY]);
+      populateXnc(xncConfig);
+      refreshRuleStatus();
+    } catch (e) {
+      showJsErrorBanner('Gagal memuat konfigurasi: ' + (e && e.message ? e.message : String(e)));
+    }
 
-    // Muat xvcSettings
-    chrome.runtime.sendMessage({ type: 'XVC_GET_SETTINGS' }, (res) => {
-      if (res && res.settings) ctrlCurrent = xvcMergeSettings(res.settings);
+    try {
+      chrome.runtime.sendMessage({ type: 'XVC_GET_SETTINGS' }, (res) => {
+        if (res && res.settings) ctrlCurrent = xvcMergeSettings(res.settings);
+        renderCtrl(ctrlCurrent);
+      });
+    } catch (e) {
+      console.warn('[xCS] controller init fallback:', e);
       renderCtrl(ctrlCurrent);
-    });
+    }
 
-    // Sinkron real-time saat storage berubah di WebView lain
     chrome.storage.onChanged.addListener((changes, area) => {
       if (area !== 'local') return;
       if (changes[XNC_STORAGE_KEY]) {
         xncConfig = mergeXnc(changes[XNC_STORAGE_KEY].newValue);
         populateXnc(xncConfig);
+        refreshRuleStatus();
       }
       if (changes.xvcSettings) {
         ctrlCurrent = xvcMergeSettings(changes.xvcSettings.newValue);
@@ -1279,15 +1464,6 @@
       }
     });
 
-    // Auto-Login check
-    const session = refreshAccountPanel();
-    if (session.loggedIn) {
-      showAppShell('explore');
-    } else {
-      showAuthScreen();
-    }
-
-    // Polling ringan statistik live saat dashboard terbuka
     setInterval(() => {
       if (!$('appShell').classList.contains('hidden') || !$('quickOverlay').classList.contains('hidden')) {
         refreshLiveStats();

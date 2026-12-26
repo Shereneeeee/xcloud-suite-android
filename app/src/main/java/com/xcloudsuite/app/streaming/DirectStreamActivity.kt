@@ -1,7 +1,10 @@
 package com.xcloudsuite.app.streaming
 
 import android.annotation.SuppressLint
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Context
+import android.content.Intent
 import android.graphics.Color
 import android.graphics.drawable.GradientDrawable
 import android.media.AudioManager
@@ -25,12 +28,12 @@ import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import androidx.lifecycle.lifecycleScope
 import coil.load
+import com.xcloudsuite.app.MainActivity
 import com.xcloudsuite.app.R
 import com.xcloudsuite.app.bridge.AndroidExtensionBridge
+import com.xcloudsuite.app.bridge.DnrRuleInterceptor
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
-import org.json.JSONArray
-import org.json.JSONObject
 import org.webrtc.SurfaceViewRenderer
 import java.util.Locale
 
@@ -62,9 +65,17 @@ class DirectStreamActivity : AppCompatActivity(), XCloudWebRtcClient.Callbacks {
     private lateinit var btnCancelLoading: Button
 
     private lateinit var errorOverlay: FrameLayout
+    private lateinit var errorBadgeOffering: TextView
+    private lateinit var errorBadgeHttp: TextView
+    private lateinit var errorBadgeBypass: TextView
     private lateinit var errorDetailText: TextView
+    private lateinit var btnToggleRawError: TextView
+    private lateinit var errorRawDetailText: TextView
     private lateinit var btnErrorRetry: Button
+    private lateinit var btnErrorBypassSettings: Button
+    private lateinit var btnErrorCopyLog: Button
     private lateinit var btnErrorHome: Button
+    private var lastErrorLog: String = ""
 
     private lateinit var panelScrim: View
     private lateinit var edgeHandleTab: TextView
@@ -148,37 +159,21 @@ class DirectStreamActivity : AppCompatActivity(), XCloudWebRtcClient.Callbacks {
     }
 
     private fun loadUserSettings() {
-        val prefs = getSharedPreferences(AndroidExtensionBridge.PREFS_STORAGE, Context.MODE_PRIVATE)
-        val rawXnc = prefs.getString("xncConfig", null)
-        if (rawXnc != null) {
-            val cfg = unwrapStoredJson(rawXnc)
-            if (cfg != null) {
-                targetResolution = cfg.optString("targetResolution", "1080p")
-                preferredCodec = cfg.optString("codec", "auto")
-                maxBitrateMbps = cfg.optInt("maxBitrateMbps", 20)
-                colorProfile = cfg.optString("colorProfile", "auto")
-                regionPreset = cfg.optString("regionPreset", "sg")
-                videoFit = cfg.optString("videoFit", "contain")
-                showHud = cfg.optBoolean("showHud", true)
-            }
+        val cfg = AndroidExtensionBridge.readConfigObject(this, "xncConfig")
+        if (cfg != null) {
+            targetResolution = cfg.optString("targetResolution", "1080p")
+            preferredCodec = cfg.optString("codec", "auto")
+            maxBitrateMbps = cfg.optInt("maxBitrateMbps", 20)
+            colorProfile = cfg.optString("colorProfile", "auto")
+            regionPreset = DnrRuleInterceptor.normalizeRegionPreset(cfg.optString("regionPreset", "sg"))
+            videoFit = cfg.optString("videoFit", "contain")
+            showHud = cfg.optBoolean("showHud", true)
         }
-        val rawXvc = prefs.getString("xvcSettings", null)
-        if (rawXvc != null) {
-            val ctrl = unwrapStoredJson(rawXvc)
-            if (ctrl != null) {
-                kbmEnabled = ctrl.optBoolean("keyboardFallback", false)
-                inputChannel.deadzone = ctrl.optDouble("deadzone", 0.08).toFloat()
-                inputChannel.sensitivity = ctrl.optDouble("stickSensitivity", 1.0).toFloat()
-            }
-        }
-    }
-
-    private fun unwrapStoredJson(raw: String): JSONObject? {
-        return try {
-            val arr = JSONArray(raw)
-            arr.optJSONObject(0)
-        } catch (_: Exception) {
-            try { JSONObject(raw) } catch (_: Exception) { null }
+        val ctrl = AndroidExtensionBridge.readConfigObject(this, "xvcSettings")
+        if (ctrl != null) {
+            kbmEnabled = ctrl.optBoolean("keyboardFallback", false)
+            inputChannel.deadzone = ctrl.optDouble("deadzone", 0.08).toFloat()
+            inputChannel.sensitivity = ctrl.optDouble("stickSensitivity", 1.0).toFloat()
         }
     }
 
@@ -196,8 +191,15 @@ class DirectStreamActivity : AppCompatActivity(), XCloudWebRtcClient.Callbacks {
         btnCancelLoading = findViewById(R.id.btnCancelLoading)
 
         errorOverlay = findViewById(R.id.errorOverlay)
+        errorBadgeOffering = findViewById(R.id.errorBadgeOffering)
+        errorBadgeHttp = findViewById(R.id.errorBadgeHttp)
+        errorBadgeBypass = findViewById(R.id.errorBadgeBypass)
         errorDetailText = findViewById(R.id.errorDetailText)
+        btnToggleRawError = findViewById(R.id.btnToggleRawError)
+        errorRawDetailText = findViewById(R.id.errorRawDetailText)
         btnErrorRetry = findViewById(R.id.btnErrorRetry)
+        btnErrorBypassSettings = findViewById(R.id.btnErrorBypassSettings)
+        btnErrorCopyLog = findViewById(R.id.btnErrorCopyLog)
         btnErrorHome = findViewById(R.id.btnErrorHome)
 
         panelScrim = findViewById(R.id.panelScrim)
@@ -227,8 +229,7 @@ class DirectStreamActivity : AppCompatActivity(), XCloudWebRtcClient.Callbacks {
         btnSubKbm.text = "KB+M: ${if (kbmEnabled) "ON" else "OFF"}"
 
         // Apply controller theme/opacity/scale from saved settings
-        val prefs = getSharedPreferences(AndroidExtensionBridge.PREFS_STORAGE, Context.MODE_PRIVATE)
-        prefs.getString("xvcSettings", null)?.let { unwrapStoredJson(it) }?.let { ctrl ->
+        AndroidExtensionBridge.readConfigObject(this, "xvcSettings")?.let { ctrl ->
             virtualController.setTheme(ctrl.optString("theme", "obsidian"))
             virtualController.overlayAlpha = ctrl.optDouble("opacity", 0.78).toFloat()
             virtualController.globalScale = ctrl.optDouble("scale", 1.0).toFloat()
@@ -238,8 +239,30 @@ class DirectStreamActivity : AppCompatActivity(), XCloudWebRtcClient.Callbacks {
         }
 
         btnCancelLoading.setOnClickListener { closeSessionAndFinish() }
-        btnErrorRetry.setOnClickListener { startDirectStreamingFlow() }
+        btnErrorRetry.setOnClickListener {
+            loadUserSettings()
+            startDirectStreamingFlow()
+        }
         btnErrorHome.setOnClickListener { closeSessionAndFinish() }
+        btnErrorBypassSettings.setOnClickListener {
+            val intent = Intent(this, MainActivity::class.java).apply {
+                addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+                putExtra(MainActivity.EXTRA_OPEN_SETTINGS_TAB, "codec")
+                putExtra(MainActivity.EXTRA_OPEN_XNC_SUBTAB, "network")
+            }
+            startActivity(intent)
+            closeSessionAndFinish()
+        }
+        btnErrorCopyLog.setOnClickListener {
+            val cb = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+            cb.setPrimaryClip(ClipData.newPlainText("xCloud Error Log", lastErrorLog))
+            Toast.makeText(this, "Log diagnostik disalin", Toast.LENGTH_SHORT).show()
+        }
+        btnToggleRawError.setOnClickListener {
+            val show = errorRawDetailText.visibility != View.VISIBLE
+            errorRawDetailText.visibility = if (show) View.VISIBLE else View.GONE
+            btnToggleRawError.text = if (show) "▾ Sembunyikan detail teknis server" else "▸ Lihat detail teknis server"
+        }
     }
 
     @SuppressLint("ClickableViewAccessibility")
@@ -417,29 +440,66 @@ class DirectStreamActivity : AppCompatActivity(), XCloudWebRtcClient.Callbacks {
         loadingStatusText.text = "Mengautentikasi token xCloud..."
 
         lifecycleScope.launch {
+            val bypass = DnrRuleInterceptor.resolveBypassConfig(this@DirectStreamActivity)
             if (titleId.isBlank()) {
-                showError("titleId game tidak valid. Silakan pilih game lain dari tab Jelajahi atau Pustaka.")
+                showError(
+                    message = "titleId game tidak valid. Silakan pilih game lain dari tab Jelajahi atau Pustaka.",
+                    offering = if (isF2P) "xgpuwebf2p" else "xgpuweb",
+                    bypassIp = bypass.effectiveIp
+                )
                 return@launch
             }
 
             // 1) Pertukaran token berurutan XBL -> XSTS GSSV -> gsToken
             val authRes = authClient.ensureGsSession(isF2P = isF2P, preferredRegionKey = regionPreset)
             if (!authRes.ok || authRes.data == null) {
-                showError(authRes.errorMessage)
+                val rawBuf = buildString {
+                    append("Bypass: ").append(authRes.bypassIp.ifEmpty { "OFF" })
+                    append(" | Preset: ").append(bypass.regionPreset)
+                    append(" | UA: ").append(authRes.uaLabel.ifEmpty { bypass.uaProfile.label }).append("\n")
+                    if (authRes.attempts.isNotEmpty()) {
+                        authRes.attempts.forEach { a ->
+                            append("[${a.offeringId}] HTTP ${a.httpCode} bypass=${a.bypassIp.ifEmpty { "OFF" }} :: ${a.detail}\n")
+                        }
+                    } else if (authRes.rawDetail.isNotEmpty()) {
+                        append(authRes.rawDetail)
+                    } else {
+                        append(authRes.errorMessage)
+                    }
+                }.trim()
+                val friendly = when {
+                    authRes.httpCode == 403 && !isF2P ->
+                        "Server Xbox menolak akses offering (${authRes.offeringId.ifEmpty { "xgpuweb" }}). Periksa Region Bypass atau pastikan akun memiliki langganan Game Pass Ultimate (game F2P seperti Fortnite dapat dimainkan gratis via xgpuwebf2p)."
+                    authRes.httpCode == 403 ->
+                        "Server Xbox menolak akses offering (${authRes.offeringId.ifEmpty { "xgpuwebf2p" }}). Coba ganti wilayah server atau aktifkan Bypass Region (X-Forwarded-For)."
+                    else -> authRes.errorMessage
+                }
+                showError(
+                    message = friendly,
+                    offering = authRes.offeringId.ifEmpty { if (isF2P) "xgpuwebf2p" else "xgpuweb" },
+                    httpCode = authRes.httpCode,
+                    bypassIp = authRes.bypassIp.ifEmpty { bypass.effectiveIp },
+                    rawDetail = rawBuf
+                )
                 return@launch
             }
 
             val gs = authRes.data
-            sessionManager = XCloudSessionManager(gs.baseUrl, gs.gsToken)
+            sessionManager = XCloudSessionManager(gs.baseUrl, gs.gsToken, bypass)
 
             // 2) Inisiasi sesi play REST API
             loadingStatusText.text = "Menghubungi server (${gs.offeringId})..."
             val startRes = sessionManager!!.startPlaySession(
                 titleId = titleId,
-                targetResolution = targetResolution
+                targetResolution = targetResolution,
+                osProfile = bypass.uaProfile.osName
             )
             if (startRes.isFailure) {
-                showError(startRes.exceptionOrNull()?.message ?: "Gagal memulai sesi cloud.")
+                showError(
+                    message = startRes.exceptionOrNull()?.message ?: "Gagal memulai sesi cloud.",
+                    offering = gs.offeringId,
+                    bypassIp = bypass.effectiveIp
+                )
                 return@launch
             }
 
@@ -452,7 +512,11 @@ class DirectStreamActivity : AppCompatActivity(), XCloudWebRtcClient.Callbacks {
                 }
             }
             if (readyRes.isFailure) {
-                showError(readyRes.exceptionOrNull()?.message ?: "Gagal menyiapkan mesin cloud.")
+                showError(
+                    message = readyRes.exceptionOrNull()?.message ?: "Gagal menyiapkan mesin cloud.",
+                    offering = gs.offeringId,
+                    bypassIp = bypass.effectiveIp
+                )
                 return@launch
             }
 
@@ -465,11 +529,26 @@ class DirectStreamActivity : AppCompatActivity(), XCloudWebRtcClient.Callbacks {
         }
     }
 
-    private fun showError(message: String) {
+    private fun showError(
+        message: String,
+        offering: String = if (isF2P) "xgpuwebf2p" else "xgpuweb",
+        httpCode: Int = 0,
+        bypassIp: String = "",
+        rawDetail: String = ""
+    ) {
+        val effBypass = bypassIp.ifEmpty { "OFF" }
+        val effHttp = if (httpCode > 0) httpCode.toString() else "—"
+        lastErrorLog = "Game: $gameTitle ($titleId)\nOffering: $offering\nHTTP: $effHttp\nBypass: $effBypass\nMessage: $message\nDetail:\n${rawDetail.ifEmpty { message }}"
         runOnUiThread {
             loadingOverlay.visibility = View.GONE
             errorOverlay.visibility = View.VISIBLE
+            errorBadgeOffering.text = "Offering: $offering"
+            errorBadgeHttp.text = "HTTP: $effHttp"
+            errorBadgeBypass.text = "Bypass: $effBypass"
             errorDetailText.text = message
+            errorRawDetailText.text = rawDetail.ifEmpty { message }
+            errorRawDetailText.visibility = View.GONE
+            btnToggleRawError.text = "▸ Lihat detail teknis server"
         }
     }
 

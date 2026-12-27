@@ -469,20 +469,17 @@ class MainActivity : AppCompatActivity(), AndroidExtensionBridge.HostCallback {
     }
 
     override fun onStartMicrosoftWebViewLogin() {
+        // Samakan dengan open-xCloud-Suite-: gunakan OAuth2 Device Code v2.0
+        // (client_id 1f907974-e22b-4810-a9de-d9647380c97e) karena token legacy
+        // WebView 00000000402b5328 ditolak oleh GSSV (HTTP 403 OfferingAccessDenied).
         runOnUiThread {
-            oauthActive = true
-            oauthStatusText.text = "Membuka login resmi Microsoft..."
-            dnrInterceptor.applyUserAgentToWebView(oauthWebView, forceDesktopForOAuth = true)
-            uiWebView.visibility = View.GONE
-            oauthWebView.visibility = View.VISIBLE
-            oauthHeaderBar.visibility = View.VISIBLE
-            val oauthUrl = "https://login.live.com/oauth20_authorize.srf" +
-                "?client_id=${XCloudAuthClient.LIVE_OAUTH_CLIENT_ID}" +
-                "&response_type=token" +
-                "&scope=XboxLive.signin%20offline_access" +
-                "&redirect_uri=https%3A%2F%2Flogin.live.com%2Foauth20_desktop.srf"
-            oauthWebView.loadUrl(oauthUrl)
+            emitUiEvent("onDeviceCodeEvent", JSONObject().apply {
+                put("event", "requesting")
+                put("stage", "DeviceCode")
+                put("message", "Menggunakan login Microsoft v2.0 (setara open-xCloud). Meminta kode verifikasi...")
+            })
         }
+        deviceCodeClient.startDeviceCodeFlow()
     }
 
     override fun onStartDeviceCodeLogin() = deviceCodeClient.startDeviceCodeFlow()

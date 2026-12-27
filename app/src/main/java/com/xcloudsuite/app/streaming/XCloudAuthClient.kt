@@ -184,6 +184,12 @@ class XCloudAuthClient(private val context: Context) {
         prefs.edit().clear().commit()
     }
 
+    fun isUsingLegacyWebViewToken(): Boolean {
+        val src = prefs.getString(KEY_MS_AUTH_SOURCE, "").orEmpty()
+        val cid = prefs.getString(KEY_MS_CLIENT_ID, "").orEmpty()
+        return src == "microsoft_webview" || cid == LIVE_OAUTH_CLIENT_ID
+    }
+
     fun getGamertag(): String = prefs.getString(KEY_GAMERTAG, "").orEmpty()
 
     fun getCachedRegions(): List<RegionInfo> {
@@ -718,8 +724,13 @@ class XCloudAuthClient(private val context: Context) {
             if (lastCode != 403) break
         }
 
+        val legacyNote = if (clientId == LIVE_OAUTH_CLIENT_ID || authSource == "microsoft_webview") {
+            " Token masih berasal dari login WebView lama ($LIVE_OAUTH_CLIENT_ID). Logout lalu login ulang agar memakai client_id open-xCloud (${DeviceCodeAuthClient.CLIENT_ID})."
+        } else {
+            ""
+        }
         val hint = when (lastCode) {
-            401, 403 -> "Akses ditolak untuk offering '$offeringId' (HTTP $lastCode, bypass=${lastIp.ifEmpty { "OFF" }}, src=$authSource, clientId=$clientId). Detail: $lastDetail"
+            401, 403 -> "Akses ditolak untuk offering '$offeringId' (HTTP $lastCode, bypass=${lastIp.ifEmpty { "OFF" }}, src=$authSource, clientId=$clientId).$legacyNote Detail: $lastDetail"
             404 -> "Endpoint offering '$offeringId' tidak tersedia (HTTP 404)."
             else -> "Server xCloud menolak login (HTTP $lastCode, src=$authSource, clientId=$clientId). Detail: $lastDetail"
         }

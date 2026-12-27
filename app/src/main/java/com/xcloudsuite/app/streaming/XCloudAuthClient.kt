@@ -211,8 +211,7 @@ class XCloudAuthClient(private val context: Context) {
         overrideIp: String = bypass.effectiveIp,
         overrideRegionPreset: String = bypass.regionPreset
     ): Request.Builder {
-        builder.addHeader("Content-Type", "application/json")
-            .addHeader("Accept", "application/json")
+        builder.header("Accept", "application/json")
             .addHeader("Cache-Control", "no-store, must-revalidate, no-cache")
             .addHeader("x-gssv-client", "XboxComBrowser")
             .addHeader("Origin", "https://www.xbox.com")
@@ -375,9 +374,11 @@ class XCloudAuthClient(private val context: Context) {
         val primaryRes = exchangeGsToken(xstsToken, primaryOffering, primaryEndpoint, effRegion, bypass)
         if (primaryRes.ok) return@withContext primaryRes
 
-        if (!isF2P) {
-            Log.w(TAG, "Primary xgpuweb failed (HTTP ${primaryRes.httpCode}, bypass=${bypass.effectiveIp.ifEmpty { "OFF" }}); trying xgpuwebf2p fallback.")
-            val fallbackRes = exchangeGsToken(xstsToken, "xgpuwebf2p", GSSV_LOGIN_F2P, effRegion, bypass)
+        val fallbackOffering = if (isF2P) "xgpuweb" else "xgpuwebf2p"
+        val fallbackEndpoint = if (isF2P) GSSV_LOGIN_GPU else GSSV_LOGIN_F2P
+        if (primaryRes.httpCode == 403 || !isF2P) {
+            Log.w(TAG, "Primary $primaryOffering failed (HTTP ${primaryRes.httpCode}, bypass=${bypass.effectiveIp.ifEmpty { "OFF" }}); trying $fallbackOffering fallback.")
+            val fallbackRes = exchangeGsToken(xstsToken, fallbackOffering, fallbackEndpoint, effRegion, bypass)
             if (fallbackRes.ok) return@withContext fallbackRes
 
             val combinedAttempts = primaryRes.attempts + fallbackRes.attempts
@@ -586,7 +587,11 @@ class XCloudAuthClient(private val context: Context) {
         bypass: DnrRuleInterceptor.BypassConfig
     ): AuthResult<GsSession> {
         val candidates = mutableListOf<Pair<String, String>>()
+        // Coba konfigurasi user dulu, lalu tanpa X-Forwarded-For (bila VPN aktif), lalu daftar IP non-Azure
         candidates.add(bypass.regionPreset to bypass.effectiveIp)
+        if (bypass.effectiveIp.isNotEmpty()) {
+            candidates.add("" to "")
+        }
         if (bypass.regionBypass) {
             for ((preset, ip) in DnrRuleInterceptor.FALLBACK_SERVED_IPS) {
                 if (ip != bypass.effectiveIp) {
@@ -610,10 +615,18 @@ class XCloudAuthClient(private val context: Context) {
         }
 
         for ((presetKey, spoofIp) in candidates) {
+            val hostsToTry = buildList {
+                add(endpoint)
+                val cleanPreset = presetKey.trim().lowercase()
+                if (cleanPreset.isNotEmpty()) {
+                    add("https://$cleanPreset.core.gssv-play-prod.xboxlive.com/v2/login/user")
+                }
+            }
+            for (targetUrl in hostsToTry) {
             lastIp = spoofIp
             val attemptRes = try {
                 val reqBuilder = Request.Builder()
-                    .url(endpoint)
+                    .url(targetUrl)
                     .post(payload.toString().toRequestBody(JSON_MEDIA))
                 applyGssvHeaders(
                     builder = reqBuilder,
@@ -720,7 +733,9 @@ class XCloudAuthClient(private val context: Context) {
             }
 
             if (attemptRes != null) return attemptRes
-            // Hanya retry IP fallback jika server menolak akses/wilayah (HTTP 403)
+            // Hanya retry host/IP fallback jika server menolak akses/wilayah (HTTP 403)
+            if (lastCode != 403) break
+            }
             if (lastCode != 403) break
         }
 

@@ -194,6 +194,11 @@ class XCloudAuthClient(private val context: Context) {
     /**
      * Terapkan header bypass region (X-Forwarded-For) + UA + Client Hints + x-gssv-client secara konsisten.
      */
+    /**
+     * Header minimal 1:1 dengan open-xCloud-Suite- AuthRepository.loginAs():
+     * tidak mengirim User-Agent Tizen TV ataupun sec-ch-ua-* agar tidak bentrok
+     * dengan x-gssv-client: XboxComBrowser.
+     */
     private fun applyGssvHeaders(
         builder: Request.Builder,
         bypass: DnrRuleInterceptor.BypassConfig,
@@ -206,14 +211,6 @@ class XCloudAuthClient(private val context: Context) {
             .addHeader("x-gssv-client", "XboxComBrowser")
             .addHeader("Origin", "https://www.xbox.com")
             .addHeader("Referer", "https://www.xbox.com/")
-            .addHeader("User-Agent", bypass.uaProfile.userAgent)
-            .addHeader("Accept-Language", DnrRuleInterceptor.resolveAcceptLanguage(overrideRegionPreset))
-
-        if (bypass.uaActive) {
-            builder.addHeader("sec-ch-ua-mobile", bypass.uaProfile.secChUaMobile)
-            builder.addHeader("sec-ch-ua-platform", bypass.uaProfile.secChUaPlatform)
-            bypass.uaProfile.secChUa?.let { builder.addHeader("sec-ch-ua", it) }
-        }
         if (overrideIp.isNotEmpty()) {
             builder.addHeader("X-Forwarded-For", overrideIp)
         }
@@ -592,6 +589,10 @@ class XCloudAuthClient(private val context: Context) {
             }
         }
 
+        val authSource = prefs.getString(KEY_MS_AUTH_SOURCE, "unknown").orEmpty().ifBlank { "unknown" }
+        val clientId = prefs.getString(KEY_MS_CLIENT_ID, "unknown").orEmpty().ifBlank { "unknown" }
+        val gssvUaLabel = "XboxComBrowser (no-Tizen-UA)"
+
         val allAttempts = mutableListOf<AttemptInfo>()
         var lastCode = 0
         var lastDetail = ""
@@ -623,16 +624,17 @@ class XCloudAuthClient(private val context: Context) {
                     lastDetail = sanitized
 
                     if (!resp.isSuccessful) {
+                        val diagDetail = "$sanitized [src=$authSource clientId=$clientId]"
                         val attempt = AttemptInfo(
                             offeringId = offeringId,
                             httpCode = resp.code,
                             bypassIp = spoofIp,
-                            uaLabel = bypass.uaProfile.label,
-                            detail = sanitized,
+                            uaLabel = gssvUaLabel,
+                            detail = diagDetail,
                             ok = false
                         )
                         allAttempts.add(attempt)
-                        Log.w(TAG, "GSSV login failed: offering=$offeringId http=${resp.code} preset=$presetKey bypass=${spoofIp.ifEmpty { "OFF" }} ua=${bypass.uaProfile.key} body=$sanitized")
+                        Log.w(TAG, "GSSV login failed: offering=$offeringId http=${resp.code} preset=$presetKey bypass=${spoofIp.ifEmpty { "OFF" }} src=$authSource clientId=$clientId body=$sanitized")
                         return@use null
                     }
 
@@ -717,9 +719,9 @@ class XCloudAuthClient(private val context: Context) {
         }
 
         val hint = when (lastCode) {
-            401, 403 -> "Akses ditolak untuk offering '$offeringId' (HTTP $lastCode, bypass=${lastIp.ifEmpty { "OFF" }}, UA=${bypass.uaProfile.label}). Detail: $lastDetail"
+            401, 403 -> "Akses ditolak untuk offering '$offeringId' (HTTP $lastCode, bypass=${lastIp.ifEmpty { "OFF" }}, src=$authSource, clientId=$clientId). Detail: $lastDetail"
             404 -> "Endpoint offering '$offeringId' tidak tersedia (HTTP 404)."
-            else -> "Server xCloud menolak login (HTTP $lastCode). Detail: $lastDetail"
+            else -> "Server xCloud menolak login (HTTP $lastCode, src=$authSource, clientId=$clientId). Detail: $lastDetail"
         }
         return AuthResult(
             ok = false,
@@ -727,8 +729,8 @@ class XCloudAuthClient(private val context: Context) {
             httpCode = lastCode,
             offeringId = offeringId,
             bypassIp = lastIp,
-            uaLabel = bypass.uaProfile.label,
-            rawDetail = lastDetail,
+            uaLabel = gssvUaLabel,
+            rawDetail = "$lastDetail [src=$authSource clientId=$clientId]",
             attempts = allAttempts
         )
     }

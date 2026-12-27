@@ -158,12 +158,25 @@ class XCloudAuthClient(private val context: Context) {
 
     fun saveWebViewGsTokenIfPresent(token: String, baseUrl: String = "", offeringId: String = "xgpuweb") {
         if (token.length < 40) return
-        val effectiveBase = baseUrl.ifBlank { "https://xgpuweb.gssv-play-prod.xboxlive.com" }
+        val isF2pOffering = offeringId == "xgpuwebf2p"
+        val defaultBase = if (isF2pOffering) {
+            "https://xgpuwebf2p.gssv-play-prod.xboxlive.com"
+        } else {
+            "https://xgpuweb.gssv-play-prod.xboxlive.com"
+        }
+        val effectiveBase = baseUrl.ifBlank { defaultBase }.trimEnd('/')
+        val expMs = System.currentTimeMillis() + 3 * 60 * 60 * 1000L
         prefs.edit().apply {
-            putString(KEY_GS_TOKEN, token)
-            putString(KEY_GS_BASE_URL, effectiveBase.trimEnd('/'))
-            putString(KEY_GS_OFFERING, offeringId)
-            putLong(KEY_GS_EXP, System.currentTimeMillis() + 3 * 60 * 60 * 1000L)
+            if (isF2pOffering) {
+                putString(KEY_F2P_TOKEN, token)
+                putString(KEY_F2P_BASE_URL, effectiveBase)
+                putLong(KEY_F2P_EXP, expMs)
+            } else {
+                putString(KEY_GS_TOKEN, token)
+                putString(KEY_GS_BASE_URL, effectiveBase)
+                putString(KEY_GS_OFFERING, offeringId)
+                putLong(KEY_GS_EXP, expMs)
+            }
         }.commit()
     }
 
@@ -181,7 +194,12 @@ class XCloudAuthClient(private val context: Context) {
     /**
      * Terapkan header bypass region (X-Forwarded-For) + UA + Client Hints + x-gssv-client secara konsisten.
      */
-    private fun applyGssvHeaders(builder: Request.Builder, bypass: DnrRuleInterceptor.BypassConfig): Request.Builder {
+    private fun applyGssvHeaders(
+        builder: Request.Builder,
+        bypass: DnrRuleInterceptor.BypassConfig,
+        overrideIp: String = bypass.effectiveIp,
+        overrideRegionPreset: String = bypass.regionPreset
+    ): Request.Builder {
         builder.addHeader("Content-Type", "application/json")
             .addHeader("Accept", "application/json")
             .addHeader("Cache-Control", "no-store, must-revalidate, no-cache")
@@ -189,15 +207,15 @@ class XCloudAuthClient(private val context: Context) {
             .addHeader("Origin", "https://www.xbox.com")
             .addHeader("Referer", "https://www.xbox.com/")
             .addHeader("User-Agent", bypass.uaProfile.userAgent)
-            .addHeader("Accept-Language", DnrRuleInterceptor.resolveAcceptLanguage(bypass.regionPreset))
+            .addHeader("Accept-Language", DnrRuleInterceptor.resolveAcceptLanguage(overrideRegionPreset))
 
         if (bypass.uaActive) {
             builder.addHeader("sec-ch-ua-mobile", bypass.uaProfile.secChUaMobile)
             builder.addHeader("sec-ch-ua-platform", bypass.uaProfile.secChUaPlatform)
             bypass.uaProfile.secChUa?.let { builder.addHeader("sec-ch-ua", it) }
         }
-        if (bypass.effectiveIp.isNotEmpty()) {
-            builder.addHeader("X-Forwarded-For", bypass.effectiveIp)
+        if (overrideIp.isNotEmpty()) {
+            builder.addHeader("X-Forwarded-For", overrideIp)
         }
         return builder
     }
@@ -311,19 +329,24 @@ class XCloudAuthClient(private val context: Context) {
             extractTokenFromXboxCookies()
         } else null
         if (cookieToken != null && cookieToken.startsWith("eyJ")) {
-            saveWebViewGsTokenIfPresent(cookieToken)
+            val cookieOffering = if (isF2P) "xgpuwebf2p" else "xgpuweb"
+            val cookieBase = if (isF2P) {
+                "https://xgpuwebf2p.gssv-play-prod.xboxlive.com"
+            } else {
+                "https://xgpuweb.gssv-play-prod.xboxlive.com"
+            }
+            saveWebViewGsTokenIfPresent(cookieToken, baseUrl = cookieBase, offeringId = cookieOffering)
             return@withContext AuthResult(
                 ok = true,
                 data = GsSession(
                     gsToken = cookieToken,
-                    offeringId = if (isF2P) "xgpuwebf2p" else "xgpuweb",
-                    baseUrl = if (isF2P) "https://xgpuwebf2p.gssv-play-prod.xboxlive.com"
-                    else "https://xgpuweb.gssv-play-prod.xboxlive.com",
+                    offeringId = cookieOffering,
+                    baseUrl = cookieBase,
                     regions = getCachedRegions(),
                     expiresAtMs = now + 3600_000L,
                     gamertag = getGamertag()
                 ),
-                offeringId = if (isF2P) "xgpuwebf2p" else "xgpuweb",
+                offeringId = cookieOffering,
                 bypassIp = bypass.effectiveIp,
                 uaLabel = bypass.uaProfile.label
             )
@@ -483,6 +506,8 @@ class XCloudAuthClient(private val context: Context) {
                     .post(payload.toString().toRequestBody(JSON_MEDIA))
                     .addHeader("Accept", "application/json")
                     .addHeader("x-xbl-contract-version", "1")
+                    .addHeader("Origin", "https://www.xbox.com")
+                    .addHeader("Referer", "https://www.xbox.com/")
                     .build()
                 http.newCall(req).execute().use { resp ->
                     lastCode = resp.code
@@ -526,6 +551,8 @@ class XCloudAuthClient(private val context: Context) {
                 .post(payload.toString().toRequestBody(JSON_MEDIA))
                 .addHeader("Accept", "application/json")
                 .addHeader("x-xbl-contract-version", "1")
+                .addHeader("Origin", "https://www.xbox.com")
+                .addHeader("Referer", "https://www.xbox.com/")
                 .build()
 
             http.newCall(req).execute().use { resp ->
@@ -555,115 +582,155 @@ class XCloudAuthClient(private val context: Context) {
         preferredRegionKey: String,
         bypass: DnrRuleInterceptor.BypassConfig
     ): AuthResult<GsSession> {
-        val spoofIp = bypass.effectiveIp
-        return try {
-            val payload = JSONObject().apply {
-                put("token", xstsToken)
-                put("offeringId", offeringId)
+        val candidates = mutableListOf<Pair<String, String>>()
+        candidates.add(bypass.regionPreset to bypass.effectiveIp)
+        if (bypass.regionBypass) {
+            for ((preset, ip) in DnrRuleInterceptor.FALLBACK_SERVED_IPS) {
+                if (ip != bypass.effectiveIp) {
+                    candidates.add(preset to ip)
+                }
             }
-            val reqBuilder = Request.Builder()
-                .url(endpoint)
-                .post(payload.toString().toRequestBody(JSON_MEDIA))
-            applyGssvHeaders(reqBuilder, bypass)
-            val req = reqBuilder.build()
+        }
 
-            http.newCall(req).execute().use { resp ->
-                val text = resp.body?.string().orEmpty()
-                val sanitized = text.replace(Regex("\"(gsToken|token)\"\\s*:\\s*\"[^\"]+\""), "\"$1\":\"[REDACTED]\"").take(220)
-                if (!resp.isSuccessful) {
-                    val attempt = AttemptInfo(
-                        offeringId = offeringId,
+        val allAttempts = mutableListOf<AttemptInfo>()
+        var lastCode = 0
+        var lastDetail = ""
+        var lastIp = bypass.effectiveIp
+
+        val payload = JSONObject().apply {
+            put("token", xstsToken)
+            put("offeringId", offeringId)
+        }
+
+        for ((presetKey, spoofIp) in candidates) {
+            lastIp = spoofIp
+            val attemptRes = try {
+                val reqBuilder = Request.Builder()
+                    .url(endpoint)
+                    .post(payload.toString().toRequestBody(JSON_MEDIA))
+                applyGssvHeaders(
+                    builder = reqBuilder,
+                    bypass = bypass,
+                    overrideIp = spoofIp,
+                    overrideRegionPreset = presetKey
+                )
+                val req = reqBuilder.build()
+
+                http.newCall(req).execute().use { resp ->
+                    val text = resp.body?.string().orEmpty()
+                    val sanitized = text.replace(Regex("\"(gsToken|token)\"\\s*:\\s*\"[^\"]+\""), "\"$1\":\"[REDACTED]\"").take(220)
+                    lastCode = resp.code
+                    lastDetail = sanitized
+
+                    if (!resp.isSuccessful) {
+                        val attempt = AttemptInfo(
+                            offeringId = offeringId,
+                            httpCode = resp.code,
+                            bypassIp = spoofIp,
+                            uaLabel = bypass.uaProfile.label,
+                            detail = sanitized,
+                            ok = false
+                        )
+                        allAttempts.add(attempt)
+                        Log.w(TAG, "GSSV login failed: offering=$offeringId http=${resp.code} preset=$presetKey bypass=${spoofIp.ifEmpty { "OFF" }} ua=${bypass.uaProfile.key} body=$sanitized")
+                        return@use null
+                    }
+
+                    val json = JSONObject(text)
+                    val gsToken = json.optString("gsToken")
+                    if (gsToken.isEmpty()) {
+                        allAttempts.add(
+                            AttemptInfo(
+                                offeringId = offeringId,
+                                httpCode = resp.code,
+                                bypassIp = spoofIp,
+                                uaLabel = bypass.uaProfile.label,
+                                detail = "Empty gsToken",
+                                ok = false
+                            )
+                        )
+                        return@use null
+                    }
+                    val durationSec = json.optLong("durationInSeconds", 14400L)
+                    val expMs = System.currentTimeMillis() + (durationSec * 1000L)
+
+                    val regionsArr = json.optJSONObject("offeringSettings")?.optJSONArray("regions")
+                    val regionsJsonStr = regionsArr?.toString() ?: "[]"
+                    val regions = parseRegions(regionsJsonStr)
+                    val bestBase = resolveBestBaseUrl(regions, preferredRegionKey).ifEmpty {
+                        endpoint.substringBefore("/v2/login")
+                    }
+
+                    prefs.edit().apply {
+                        if (offeringId == "xgpuwebf2p") {
+                            putString(KEY_F2P_TOKEN, gsToken)
+                            putString(KEY_F2P_BASE_URL, bestBase)
+                            putLong(KEY_F2P_EXP, expMs)
+                            if (regions.isNotEmpty()) putString(KEY_GS_REGIONS, regionsJsonStr)
+                        } else {
+                            putString(KEY_GS_TOKEN, gsToken)
+                            putString(KEY_GS_BASE_URL, bestBase)
+                            putString(KEY_GS_OFFERING, offeringId)
+                            putString(KEY_GS_REGIONS, regionsJsonStr)
+                            putLong(KEY_GS_EXP, expMs)
+                        }
+                    }.commit()
+
+                    allAttempts.add(AttemptInfo(offeringId, resp.code, spoofIp, bypass.uaProfile.label, "OK ($presetKey)", true))
+                    Log.i(TAG, "GSSV login OK: offering=$offeringId preset=$presetKey base=$bestBase regions=${regions.size} bypass=${spoofIp.ifEmpty { "OFF" }}")
+                    AuthResult(
+                        ok = true,
+                        data = GsSession(
+                            gsToken = gsToken,
+                            offeringId = offeringId,
+                            baseUrl = bestBase,
+                            regions = regions,
+                            expiresAtMs = expMs,
+                            gamertag = getGamertag(),
+                            xuid = prefs.getString(KEY_XUID, "").orEmpty()
+                        ),
                         httpCode = resp.code,
+                        offeringId = offeringId,
                         bypassIp = spoofIp,
                         uaLabel = bypass.uaProfile.label,
-                        detail = sanitized,
-                        ok = false
-                    )
-                    Log.w(TAG, "GSSV login failed: offering=$offeringId http=${resp.code} bypass=${spoofIp.ifEmpty { "OFF" }} ua=${bypass.uaProfile.key} body=$sanitized")
-                    val hint = when (resp.code) {
-                        401, 403 -> "Akses ditolak untuk offering '$offeringId' (HTTP ${resp.code}, bypass=${spoofIp.ifEmpty { "OFF" }}, UA=${bypass.uaProfile.label}). Detail: $sanitized"
-                        404 -> "Endpoint offering '$offeringId' tidak tersedia (HTTP 404)."
-                        else -> "Server xCloud menolak login (HTTP ${resp.code}). Detail: $sanitized"
-                    }
-                    return AuthResult(
-                        ok = false,
-                        errorMessage = hint,
-                        httpCode = resp.code,
-                        offeringId = offeringId,
-                        bypassIp = spoofIp,
-                        uaLabel = bypass.uaProfile.label,
-                        rawDetail = sanitized,
-                        attempts = listOf(attempt)
+                        attempts = allAttempts
                     )
                 }
-
-                val json = JSONObject(text)
-                val gsToken = json.optString("gsToken")
-                if (gsToken.isEmpty()) {
-                    return AuthResult(
-                        ok = false,
-                        errorMessage = "Respons login xCloud ($offeringId) tidak berisi gsToken.",
-                        httpCode = resp.code,
-                        offeringId = offeringId,
-                        bypassIp = spoofIp,
-                        uaLabel = bypass.uaProfile.label
-                    )
-                }
-                val durationSec = json.optLong("durationInSeconds", 14400L)
-                val expMs = System.currentTimeMillis() + (durationSec * 1000L)
-
-                val regionsArr = json.optJSONObject("offeringSettings")?.optJSONArray("regions")
-                val regionsJsonStr = regionsArr?.toString() ?: "[]"
-                val regions = parseRegions(regionsJsonStr)
-                val bestBase = resolveBestBaseUrl(regions, preferredRegionKey).ifEmpty {
-                    endpoint.substringBefore("/v2/login")
-                }
-
-                prefs.edit().apply {
-                    if (offeringId == "xgpuwebf2p") {
-                        putString(KEY_F2P_TOKEN, gsToken)
-                        putString(KEY_F2P_BASE_URL, bestBase)
-                        putLong(KEY_F2P_EXP, expMs)
-                    } else {
-                        putString(KEY_GS_TOKEN, gsToken)
-                        putString(KEY_GS_BASE_URL, bestBase)
-                        putString(KEY_GS_OFFERING, offeringId)
-                        putString(KEY_GS_REGIONS, regionsJsonStr)
-                        putLong(KEY_GS_EXP, expMs)
-                    }
-                }.commit()
-
-                Log.i(TAG, "GSSV login OK: offering=$offeringId base=$bestBase regions=${regions.size} bypass=${spoofIp.ifEmpty { "OFF" }}")
-                AuthResult(
-                    ok = true,
-                    data = GsSession(
-                        gsToken = gsToken,
-                        offeringId = offeringId,
-                        baseUrl = bestBase,
-                        regions = regions,
-                        expiresAtMs = expMs,
-                        gamertag = getGamertag(),
-                        xuid = prefs.getString(KEY_XUID, "").orEmpty()
-                    ),
-                    httpCode = resp.code,
+            } catch (e: Exception) {
+                lastDetail = e.message.orEmpty()
+                allAttempts.add(AttemptInfo(offeringId, 0, spoofIp, bypass.uaProfile.label, lastDetail, false))
+                Log.e(TAG, "exchangeGsToken exception offering=$offeringId preset=$presetKey: ${e.message}", e)
+                return AuthResult(
+                    ok = false,
+                    errorMessage = "Gagal menghubungi server xCloud GSSV ($offeringId): ${e.message}",
                     offeringId = offeringId,
                     bypassIp = spoofIp,
                     uaLabel = bypass.uaProfile.label,
-                    attempts = listOf(AttemptInfo(offeringId, resp.code, spoofIp, bypass.uaProfile.label, "OK", true))
+                    rawDetail = lastDetail,
+                    attempts = allAttempts
                 )
             }
-        } catch (e: Exception) {
-            Log.e(TAG, "exchangeGsToken exception offering=$offeringId: ${e.message}", e)
-            AuthResult(
-                ok = false,
-                errorMessage = "Gagal menghubungi server xCloud GSSV ($offeringId): ${e.message}",
-                offeringId = offeringId,
-                bypassIp = spoofIp,
-                uaLabel = bypass.uaProfile.label,
-                rawDetail = e.message.orEmpty(),
-                attempts = listOf(AttemptInfo(offeringId, 0, spoofIp, bypass.uaProfile.label, e.message.orEmpty(), false))
-            )
+
+            if (attemptRes != null) return attemptRes
+            // Hanya retry IP fallback jika server menolak akses/wilayah (HTTP 403)
+            if (lastCode != 403) break
         }
+
+        val hint = when (lastCode) {
+            401, 403 -> "Akses ditolak untuk offering '$offeringId' (HTTP $lastCode, bypass=${lastIp.ifEmpty { "OFF" }}, UA=${bypass.uaProfile.label}). Detail: $lastDetail"
+            404 -> "Endpoint offering '$offeringId' tidak tersedia (HTTP 404)."
+            else -> "Server xCloud menolak login (HTTP $lastCode). Detail: $lastDetail"
+        }
+        return AuthResult(
+            ok = false,
+            errorMessage = hint,
+            httpCode = lastCode,
+            offeringId = offeringId,
+            bypassIp = lastIp,
+            uaLabel = bypass.uaProfile.label,
+            rawDetail = lastDetail,
+            attempts = allAttempts
+        )
     }
 
     private fun extractTokenFromXboxCookies(): String? {
@@ -727,7 +794,8 @@ class XCloudAuthClient(private val context: Context) {
             "us" to listOf("westus", "eastus", "centralus", "us"),
             "uk" to listOf("uksouth", "ukwest", "uk"),
             "au" to listOf("australiaeast", "australia", "au"),
-            "br" to listOf("brazilsouth", "brazil", "br")
+            "br" to listOf("brazilsouth", "brazil", "br"),
+            "pl" to listOf("poland", "pl", "westeurope", "northeurope")
         )
         val needles = hintMap[preferredRegionKey.lowercase()].orEmpty()
         if (needles.isNotEmpty()) {

@@ -104,12 +104,13 @@ const UA_PROFILES = Object.freeze({
 
 const REGION_IPS = Object.freeze({
   sg: '13.76.0.10',
-  jp: '13.78.0.10',
-  kr: '52.231.0.10',
-  us: '104.40.0.10',
+  jp: '138.199.21.239',
+  kr: '121.125.60.151',
+  us: '143.244.47.65',
   uk: '51.140.0.10',
   au: '13.70.0.10',
-  br: '191.232.0.10'
+  br: '169.150.198.66',
+  pl: '45.134.212.66'
 });
 
 const MAX_PIXELS_MAP = Object.freeze({

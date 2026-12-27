@@ -125,12 +125,25 @@ class DnrRuleInterceptor(private val context: Context) {
          */
         val REGION_IPS: Map<String, String> = linkedMapOf(
             "sg" to "13.76.0.10",
-            "jp" to "13.78.0.10",
-            "kr" to "52.231.0.10",
-            "us" to "104.40.0.10",
+            "jp" to "138.199.21.239",
+            "kr" to "121.125.60.151",
+            "us" to "143.244.47.65",
             "uk" to "51.140.0.10",
             "au" to "13.70.0.10",
-            "br" to "191.232.0.10"
+            "br" to "169.150.198.66",
+            "pl" to "45.134.212.66"
+        )
+
+        /**
+         * Urutan IP non-Azure yang dipakai untuk auto-fallback ketika GSSV mengembalikan HTTP 403.
+         * Diambil dari daftar SignInCountry open-xCloud-Suite-.
+         */
+        val FALLBACK_SERVED_IPS: List<Pair<String, String>> = listOf(
+            "us" to "143.244.47.65",
+            "jp" to "138.199.21.239",
+            "kr" to "121.125.60.151",
+            "br" to "169.150.198.66",
+            "pl" to "45.134.212.66"
         )
 
         private val REGION_ALIASES = mapOf(
@@ -140,7 +153,8 @@ class DnrRuleInterceptor(private val context: Context) {
             "us" to "us", "usa" to "us",
             "uk" to "uk", "gb" to "uk",
             "au" to "au", "australia" to "au",
-            "br" to "br", "brazil" to "br", "brasil" to "br"
+            "br" to "br", "brazil" to "br", "brasil" to "br",
+            "pl" to "pl", "poland" to "pl", "polandia" to "pl"
         )
 
         fun isValidIPv4(ip: String?): Boolean {
@@ -230,6 +244,7 @@ class DnrRuleInterceptor(private val context: Context) {
                 "uk" -> "en-GB,en;q=0.9,en-US;q=0.8"
                 "au" -> "en-AU,en;q=0.9,en-US;q=0.8"
                 "br" -> "pt-BR,pt;q=0.9,en-US;q=0.8,en;q=0.7"
+                "pl" -> "pl-PL,pl;q=0.9,en-US;q=0.8,en;q=0.7"
                 "sg" -> "en-SG,en;q=0.9,en-US;q=0.8"
                 else -> "en-US,en;q=0.9"
             }
